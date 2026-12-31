@@ -37,6 +37,7 @@
 
 #include "android.h"
 #include "efilinux.h"
+#include "ivshmem.h"
 #include "lib.h"
 #include "security.h"
 #include "vars.h"
@@ -57,8 +58,12 @@
 #ifdef USE_FIRSTSTAGE_MOUNT
 #include "firststage_mount.h"
 #endif
+#ifdef USE_TRUSTY
+#include "trusty_common.h"
+#endif
 
 #include "uefi_utils.h"
+#include "libxbc.h"
 
 #define OS_INITIATED L"os_initiated"
 
@@ -429,9 +434,11 @@ static inline EFI_STATUS handover_jump(EFI_HANDLE image,
                                        EFI_PHYSICAL_ADDRESS kernel_start)
 {
         EFI_STATUS ret = EFI_LOAD_ERROR;
-        UINTN map_key, i;
+        UINTN map_key, i, j;
 
         log(L"handover jump ...\n");
+
+        ivshmem_detach();
 
         ret = setup_gdt();
         if (EFI_ERROR(ret)) {
@@ -446,7 +453,7 @@ static inline EFI_STATUS handover_jump(EFI_HANDLE image,
          * Hence, we give two chances to ExitBootServices() to
          * succeed.
          */
-        for (i = 0; i < 2; i++) {
+        for (i = 0; i < 10; i++) {
                 ret = setup_memory_map(boot_params, &map_key);
                 if (EFI_ERROR(ret)) {
                         efi_perror(ret, L"Failed to setup memory map");
@@ -457,15 +464,28 @@ static inline EFI_STATUS handover_jump(EFI_HANDLE image,
                  * ExitBootServices() call or memory_map key might mismatch
                  * and ExitBootServices call might fail.
                  */
-
+                j=0;
                 ret = uefi_call_wrapper(BS->ExitBootServices, 2, image, map_key);
                 if (!EFI_ERROR(ret))
                         goto boot;
+		/* FixMe: Temporary change to fix RAM instability by adding
+                 * delay in few MTL Boards. This change needs to be reworked.
+                 */
+                do{
+                j+=1;
+                }while(j<2000);
         }
 
         return ret;
 
 boot:
+
+#ifdef USE_TRUSTY
+        /*
+         * Called after ExitBootService.
+         */
+        trusty_late_init();
+#endif
 
 #if __LP64__
         /* The 64-bit kernel entry is 512 bytes after the start. */
@@ -540,7 +560,7 @@ static struct boot_params *get_boot_param_hdr (VOID *bootimage)
     return (struct boot_params *)(bootimage + hdr_size);
 }
 
-static EFI_STATUS setup_ramdisk(UINT8 *bootimage, UINT8 *vendorbootimage)
+static EFI_STATUS setup_ramdisk(UINT8 *bootimage, UINT8 *initbootimage, UINT8 *vendorbootimage, UINT8 *androidcmd)
 {
         struct boot_img_hdr *aosp_header;
         struct boot_params *bp;
@@ -572,7 +592,7 @@ static EFI_STATUS setup_ramdisk(UINT8 *bootimage, UINT8 *vendorbootimage)
                     return EFI_OUT_OF_RESOURCES;
             }
             ret = memcpy_s((VOID *)(UINTN)ramdisk_addr, rsize, bootimage + roffset, rsize);
-        } else { // boot image v3
+        } else if (aosp_header->header_version == BOOT_HEADER_V3) { // boot image v3
             struct vendor_boot_img_hdr_v3 *vendor_hdr = (struct vendor_boot_img_hdr_v3 *)vendorbootimage;
             struct boot_img_hdr_v3 *boot_hdr = (struct boot_img_hdr_v3 *)bootimage;
 
@@ -590,25 +610,105 @@ static EFI_STATUS setup_ramdisk(UINT8 *bootimage, UINT8 *vendorbootimage)
 
             if ((UINTN)ramdisk_addr > bp->hdr.ramdisk_max) {
                 error(L"Ramdisk address is too high!");
-                efree(ramdisk_addr, rsize);
-                return EFI_OUT_OF_RESOURCES;
+                ret = EFI_OUT_OF_RESOURCES;
+                goto out;
             }
             ret = memcpy_s((VOID *)(UINTN)ramdisk_addr, rsize,
                             vendorbootimage + BOOT_IMG_HEADER_SIZE_V3,
                             vendor_hdr->vendor_ramdisk_size);
             if (EFI_ERROR(ret))
-                    return ret;
+                    goto out;
 
 
             ret = memcpy_s((VOID *)(UINTN)ramdisk_addr + vendor_hdr->vendor_ramdisk_size,
                             rsize, bootimage + roffset, boot_hdr->ramdisk_size);
-        }
+            if (EFI_ERROR(ret))
+                    goto out;
+        } else { // boot image v4
+            struct vendor_boot_img_hdr_v4 *vendor_hdr = (struct vendor_boot_img_hdr_v4 *)vendorbootimage;
+            struct boot_img_hdr_v4 *boot_hdr = (struct boot_img_hdr_v4 *)bootimage;
 
-        if (EFI_ERROR(ret))
+	    if (initbootimage)
+		    boot_hdr = (struct boot_img_hdr_v4 *)initbootimage;
+
+            UINT32 page_size = vendor_hdr->page_size;
+            UINT32 vendor_ramdisk_offset = ALIGN(sizeof(struct vendor_boot_img_hdr_v4), page_size);
+
+            UINT32 androidcmd_size = 0;
+            if (androidcmd != NULL)
+                    androidcmd_size = strlen(androidcmd) + 1;
+
+            UINT32 bootconfig_offset = ALIGN(sizeof(struct vendor_boot_img_hdr_v4), page_size) +
+                            ALIGN(vendor_hdr->vendor_ramdisk_size, page_size) +
+                            ALIGN(vendor_hdr->dtb_size, page_size) +
+                            ALIGN(vendor_hdr->vendor_ramdisk_table_size, page_size);
+            UINT32 rboffset = vendor_hdr->vendor_ramdisk_size + boot_hdr->ramdisk_size;
+
+            roffset = BOOT_IMG_HEADER_SIZE_V4 + ALIGN(boot_hdr->kernel_size, BOOT_IMG_HEADER_SIZE_V4);
+            rsize = boot_hdr->ramdisk_size
+                        + vendor_hdr->vendor_ramdisk_size
+                        + vendor_hdr->bootconfig_size
+                        + androidcmd_size
+                        + BOOTCONFIG_TRAILER_SIZE;
+            if (!rsize) {
+                debug(L"boot image has no ramdisk");
+                return EFI_SUCCESS; // no ramdisk, so nothing to do
+            }
+
+            bp->hdr.ramdisk_len = rsize;
+            ret = emalloc(rsize, 0x1000, &ramdisk_addr, FALSE);
+            if (EFI_ERROR(ret))
                 return ret;
+
+            if ((UINTN)ramdisk_addr > bp->hdr.ramdisk_max) {
+                error(L"Ramdisk address is too high!");
+                ret = EFI_OUT_OF_RESOURCES;
+                goto out;
+            }
+
+            ret = memcpy_s((VOID *)(UINTN)ramdisk_addr, rsize,
+                            vendorbootimage + vendor_ramdisk_offset,
+                            vendor_hdr->vendor_ramdisk_size);
+            if (EFI_ERROR(ret))
+                    goto out;
+
+
+            ret = memcpy_s((VOID *)(UINTN)ramdisk_addr + vendor_hdr->vendor_ramdisk_size,
+                            rsize, bootimage + roffset, boot_hdr->ramdisk_size);
+            if (EFI_ERROR(ret))
+                    goto out;
+
+
+            ret = memcpy_s((VOID *)(UINTN)ramdisk_addr + rboffset,
+                            rsize, vendorbootimage + bootconfig_offset,
+                            vendor_hdr->bootconfig_size);
+            if (EFI_ERROR(ret))
+                    goto out;
+
+            if (androidcmd != NULL) {
+                    int iret;
+                    iret = addBootConfigParameters(androidcmd, androidcmd_size,
+                                    (UINTN)ramdisk_addr + rboffset, vendor_hdr->bootconfig_size);
+                    if (iret < 0) {
+                            ret = EFI_INVALID_PARAMETER;
+                            goto out;
+                    }
+            } else {
+                    int iret;
+                    iret = addBootConfigTrailer((UINTN)ramdisk_addr + rboffset, vendor_hdr->bootconfig_size);
+                    if (iret < 0) {
+                            ret = EFI_INVALID_PARAMETER;
+                            goto out;
+                    }
+            }
+        }
 
         bp->hdr.ramdisk_start = (UINT32)(UINTN)ramdisk_addr;
         return EFI_SUCCESS;
+
+out:
+        efree(ramdisk_addr, rsize);
+        return ret;
 }
 
 
@@ -622,10 +722,10 @@ EFI_STATUS setup_acpi_table(VOID *bootimage,
         aosp_header = (struct boot_img_hdr *)bootimage;
 
 #ifdef USE_ACPIO
-        if (aosp_header->header_version >= 1) {
+        if (aosp_header->header_version >= 1 && aosp_header->header_version < BOOT_HEADER_V3) {
                 VOID *acpio;
                 acpio = bootimage + aosp_header->recovery_acpio_offset;
-                ret = install_acpi_table_from_recovery_acpio(acpio);
+                ret = install_acpi_table_from_recovery_acpio(acpio, aosp_header->recovery_acpio_size);
                 if (EFI_ERROR(ret)) {
                         efi_perror(ret, L"Install from recovery_acpio failed");
                         return ret;
@@ -764,6 +864,27 @@ static CHAR16 *get_reset_reason(void)
         return NULL;
 }
 
+static CHAR16 *get_vm_reboot_reason(void)
+{
+        CHAR16 *bootreason, *pos;
+	UINT8 reboot_code;
+
+	if (!is_running_on_acrn()) {
+		return NULL;
+	}
+
+	/* Read reboot code from 0xcf9 */
+	reboot_code = inb(0xcf9);
+
+	debug(L"cf9 value = %x", reboot_code);
+	if (reboot_code == 0x06) {
+		bootreason = L"warm";
+	} else {
+		bootreason = L"cold";
+	}
+
+	return bootreason;
+}
 
 static CHAR16 *get_boot_reason(void)
 {
@@ -780,7 +901,7 @@ static CHAR16 *get_boot_reason(void)
         /* in case of an OS initiated reboot => get reason from efi var */
         bootreason = get_reboot_reason();
         if (!bootreason) {
-                error(L"Error while trying to read the reboot reason");
+                info(L"Error while trying to read the reboot reason");
                 bootreason = L"unknown";
                 goto done;
         }
@@ -799,8 +920,36 @@ static CHAR16 *get_boot_reason(void)
         }
 
 done:
+#ifndef USE_SBL
         del_reboot_reason();
+#endif
         return bootreason;
+}
+
+const char *get_boot_reason_string(void)
+{
+	CHAR16 *reason16;
+	char *reason8;
+	EFI_STATUS ret;
+	UINTN len;
+
+	reason16 = get_boot_reason();
+	if (!reason16)
+		return "unknown";
+
+	len = StrLen(reason16);
+	reason8 = AllocatePool(len + 1);
+	if (!reason8)
+		return "unknown";
+
+	ret = str_to_stra(reason8, reason16, len + 1);
+	if (EFI_ERROR(ret)) {
+		FreePool(reason8);
+		error(L"Non-ascii characters found");
+		return "unknown";
+	}
+
+	return reason8;
 }
 
 EFI_STATUS prepend_command_line(CHAR16 **cmdline, CHAR16 *fmt, ...)
@@ -857,17 +1006,17 @@ static CHAR16 *get_command_line(IN struct boot_img_hdr *aosp_header,
                     ret = memcpy_s(full_cmdline, sizeof(full_cmdline), aosp_header->cmdline,
                                    BOOT_ARGS_SIZE);
                     if (EFI_ERROR(ret))
-                            return NULL;
+                            goto failed;
 
                     /* if there is extra cmdline arguments */
                     if (aosp_header->extra_cmdline[0]) {
                             /* legacy boot.img format cmdline is NUL terminated */
                             if (!aosp_header->cmdline[BOOT_ARGS_SIZE - 1])
                                     offset--;
-                            ret = memcpy_s(full_cmdline + offset, sizeof(full_cmdline),
+                            ret = memcpy_s(full_cmdline + offset, sizeof(full_cmdline) - offset,
                                            aosp_header->extra_cmdline, BOOT_EXTRA_ARGS_SIZE);
                             if (EFI_ERROR(ret))
-                                    return NULL;
+                                    goto failed;
                     }
                     cmdline16 = stra_to_str(full_cmdline);
                 } else {
@@ -876,7 +1025,7 @@ static CHAR16 *get_command_line(IN struct boot_img_hdr *aosp_header,
                 }
 
                 if (!cmdline16)
-                        return NULL;
+                        goto failed;
 #ifndef USER
         } else {
                 error(L"Boot image command line overridden with '%s'", cmdline16);
@@ -918,6 +1067,17 @@ static CHAR16 *get_command_line(IN struct boot_img_hdr *aosp_header,
 #endif
 
         return cmdline16;
+
+failed:
+#ifndef USER
+        if (cmdline_append) {
+                FreePool(cmdline_append);
+        }
+        if (cmdline_prepend) {
+                FreePool(cmdline_prepend);
+        }
+#endif
+        return NULL;
 }
 
 EFI_STATUS get_bootimage_2nd(VOID *bootimage, VOID **second, UINT32 *size)
@@ -1003,6 +1163,205 @@ static EFI_STATUS add_bootvars(VOID *bootimage, CHAR16 **cmdline16)
 }
 #endif
 
+static EFI_STATUS classify_cmd_parameters(
+                IN UINT8 *cmd_conf,
+                OUT UINT8 *androidcmd,
+                OUT UINT8 *kernelcmd
+                )
+{
+	UINT32 cnt;
+	bool end = false;
+	CHAR8 *tempChar;
+	CHAR8 *androidcmd_tmp = androidcmd;
+	CHAR8 *kernelcmd_tmp = kernelcmd;
+
+	if (cmd_conf == NULL || androidcmd == NULL || kernelcmd == NULL)
+		return EFI_INVALID_PARAMETER;
+
+	tempChar = cmd_conf;
+	while(*tempChar == ' ')
+		tempChar += 1;
+
+	while (*tempChar != '\0') {
+		cnt = 0;
+		if (strncmp(tempChar, "androidboot", strlen("androidboot")) == 0) {
+			cnt = strlen("androidboot");
+			while (true) {
+				if (tempChar[cnt] == '\0') {
+					memcpy_s(androidcmd_tmp, cnt, tempChar, cnt);
+					androidcmd_tmp += cnt;
+					end = true;
+					break;
+				} else if (tempChar[cnt] == ' ') {
+					if (tempChar[cnt - 1] == '=') {
+						memcpy_s(androidcmd_tmp, cnt, tempChar, cnt);
+						memcpy_s(androidcmd_tmp + cnt, 7, "unknown", 7);
+						androidcmd_tmp += cnt + 7;
+					} else {
+						memcpy_s(androidcmd_tmp, cnt, tempChar, cnt);
+						androidcmd_tmp += cnt;
+					}
+					*androidcmd_tmp = '\n';
+					androidcmd_tmp += 1;
+					tempChar += cnt;
+					break;
+				}
+				cnt ++;
+			}
+		} else {
+			while (true) {
+				if (tempChar[cnt] == '\0') {
+					memcpy_s(kernelcmd_tmp, cnt, tempChar, cnt);
+					kernelcmd_tmp += cnt;
+					end = true;
+					break;
+				} else if (tempChar[cnt] == ' ') {
+					memcpy_s(kernelcmd_tmp, cnt+1, tempChar, cnt+1);
+					tempChar += cnt+1;
+					kernelcmd_tmp += cnt+1;
+					break;
+				}
+				cnt ++;
+			}
+		}
+
+		if (end) break;
+
+		while(*tempChar == ' ')
+			tempChar += 1;
+	}
+
+	*androidcmd_tmp = '\0';
+	*kernelcmd_tmp = '\0';
+
+	return EFI_SUCCESS;
+}
+
+#ifdef USE_SBL
+typedef union {
+	UINT16 bdf;
+	struct {
+		UINT8 function : 3;
+		UINT8 device : 5;
+		UINT8 bus : 8;
+	};
+} pci_dev_t;
+
+typedef struct {
+	UINT16 vendor;
+	UINT16 device;
+	UINT16 command;
+	UINT16 status;
+	UINT8 revision;
+	struct {
+		UINT8 interface;
+		UINT8 sub;
+		UINT8 base;
+	} class;
+} __attribute__((packed)) pci_header_t;
+
+static inline void outl(UINT32 val, UINT32 port)
+{
+	__asm__ __volatile__("outl %0, %w1" : : "a"(val), "Nd"(port));
+}
+
+static inline UINT32 inl(UINT32 port)
+{
+	UINT32 val;
+
+	__asm__ __volatile__("inl %w1, %0" : "=a"(val) : "Nd"(port));
+	return val;
+}
+
+static UINT32 pci_read_config32(pci_dev_t dev, UINT16 reg)
+{
+	outl(0x80000000 | dev.bdf << 8 | (reg & ~3), 0xcf8);
+	return inl(0xcfc + (reg & 3));
+}
+
+static void pci_read_config(pci_dev_t dev, void *buf, UINT16 count)
+{
+	UINTN i;
+
+	for (i = 0; i < count; i += sizeof(UINT32))
+		*(UINT32 *)&buf[i] = pci_read_config32(dev, i);
+}
+
+static INT32 bridge_diskbus(UINT32 bus_num)
+{
+	UINTN i;
+	pci_dev_t dev;
+	pci_header_t header;
+	UINT32 dev_bus;
+
+	for (i = 0, dev.bdf = 0; i <= ((bus_num<<8)|0xff); i++, dev.bdf = i) {
+		UINT32 val = pci_read_config32(dev, 0);
+
+		if (val == 0xffffffff || val == 0x00000000 ||
+		    val == 0x0000ffff || val == 0xffff0000)
+			continue;
+
+		pci_read_config(dev, &header, sizeof(header));
+
+		//PCI BRIDGE
+		if (header.class.base == 0x6 && header.class.sub == 0x4) {
+			debug(L"%02x:%02x.%d \n", dev.bus, dev.device, dev.function);
+
+			dev_bus = pci_read_config32(dev, 0x18);
+			debug(L"Pci bridge: primary_bus = %x second_bus = %x\n", dev_bus&0xff, (dev_bus>>8)&0xff);
+
+			if (bus_num == ((dev_bus>>8)&0xff))
+				return i;
+		}
+	}
+
+	return -1;
+}
+
+UINT32 __attribute__((weak)) get_bootdev_diskbus()
+{
+	return 0;
+
+}
+
+static INT32 diskbus_to_bdf(UINT32 diskbus)
+{
+        UINT32 storage_bus_num;
+
+        storage_bus_num = diskbus >> 16;
+        if (storage_bus_num == 0) {
+                return (diskbus >> 8);
+        }
+
+        return bridge_diskbus(storage_bus_num);
+}
+
+extern UINT64 efiwrapper_tsc();
+
+#endif
+
+static CHAR8* find_console_prefix_end(CHAR8 *console) {
+        while (*console && (*console < '0' || *console > '9') && *console != ',' && *console != ' ' && *console != '\0') {
+                console++;
+        }
+        return console;
+}
+
+static BOOLEAN is_same_console_type(CHAR8 *sos_console, CHAR8 *kernel_console) {
+        CHAR8 *sos_prefix_end = find_console_prefix_end(sos_console);
+        CHAR8 *kernel_prefix_end = find_console_prefix_end(kernel_console);
+
+        while (sos_console < sos_prefix_end && kernel_console < kernel_prefix_end) {
+                if (*sos_console != *kernel_console) {
+                        FreePool(kernel_console);
+                        return FALSE;
+                }
+                sos_console++;
+                kernel_console++;
+        }
+
+        return (sos_console == sos_prefix_end) && (kernel_console == kernel_prefix_end);
+}
 
 /* when we call setup_command_line in EFI, parameter is EFI_GUID *swap_guid.
  * when we call setup_command_line in NON EFI, parameter is const CHAR8 *abl_cmd_line.
@@ -1013,100 +1372,122 @@ static EFI_STATUS setup_command_line(
                 IN enum boot_target boot_target,
                 IN void *parameter,
                 IN UINT8 boot_state,
-                IN VBDATA *vb_data
+                IN VBDATA *vb_data,
+                OUT UINT8 **androidcmd
                 )
 {
-        CHAR16 *cmdline16 = NULL;
-        char   *serialno = NULL;
-        CHAR16 *serialport = NULL;
-        CHAR16 *bootreason = NULL;
+	CHAR16 *cmdline16 = NULL;
+	char   *serialno = NULL;
+	CHAR16 *serialport = NULL;
+	CHAR16 *bootreason = NULL;
+	EFI_PHYSICAL_ADDRESS cmdline_addr = 0;
+	CHAR8 *cmdline;
+	CHAR8 *cmd_conf= NULL;
+	UINTN cmdlen;
+	UINTN cmdsize;
+	UINTN vb_cmdlen = 0;
+	EFI_STATUS ret;
+	struct boot_params *buf;
+	struct boot_img_hdr *aosp_header;
+	CHAR8 time_str8[128] = {0};
+	CHAR16 *time_str16 = NULL;
+	EFI_GUID *swap_guid = NULL;
+	CHAR8 *abl_cmd_line = NULL;
+	BOOLEAN is_uefi = TRUE;
+	UINTN abl_cmd_len = 0;
+#ifdef USE_SBL
+	const char *cmd_for_kernel = NULL;
+	char *tmp = NULL;
+	UINT64 tick, bt_us;
+	UINT32 bt_ms;
+	UINT32 tsc_mhz;
+#endif
 
-        EFI_PHYSICAL_ADDRESS cmdline_addr;
-        CHAR8 *cmdline;
-        UINTN cmdlen;
-        UINTN cmdsize;
-        UINTN vb_cmdlen = 0;
-        EFI_STATUS ret;
-        struct boot_params *buf;
-        struct boot_img_hdr *aosp_header;
-        CHAR8 time_str8[128] = {0};
-        CHAR16 *time_str16 = NULL;
-        EFI_GUID *swap_guid = NULL;
-        CHAR8 *abl_cmd_line = NULL;
-        BOOLEAN is_uefi = TRUE;
-        UINTN abl_cmd_len = 0;
+	is_uefi = is_UEFI();
 
-        is_uefi = is_UEFI();
+	if (is_uefi)
+		swap_guid = (EFI_GUID *)parameter;
+	else {
+		abl_cmd_line = (CHAR8 *)parameter;
+		if (abl_cmd_line != NULL)
+			abl_cmd_len = strlen(abl_cmd_line);
+	}
 
-        if (is_uefi)
-                swap_guid = (EFI_GUID *)parameter;
-        else {
-                abl_cmd_line = (CHAR8 *)parameter;
-                if (abl_cmd_line != NULL)
-                    abl_cmd_len = strlen(abl_cmd_line);
+	aosp_header = (struct boot_img_hdr *)bootimage;
+	cmdline16 = get_command_line(aosp_header, boot_target);
+	if (!cmdline16) {
+		ret = EFI_OUT_OF_RESOURCES;
+		goto out;
+	}
+
+	if (aosp_header->header_version >= BOOT_HEADER_V3) {
+		struct vendor_boot_img_hdr_v3 *v3 = (struct vendor_boot_img_hdr_v3 *)vendorbootimage;
+		ret = prepend_command_line(&cmdline16, L"%a", v3->cmdline);
+	}
+
+	/* Append serial number from DMI */
+	serialno = get_serial_number();
+	if (serialno) {
+		ret = prepend_command_line(&cmdline16,
+				L"androidboot.serialno=%a g_ffs.iSerialNumber=%a",
+				serialno, serialno);
+		if (EFI_ERROR(ret))
+			goto out;
+	}
+
+	if (boot_target == CHARGER) {
+		ret = prepend_command_line(&cmdline16,
+				L"androidboot.mode=charger");
+		if (EFI_ERROR(ret))
+			goto out;
+	}
+
+	if (is_uefi)
+		bootreason = get_boot_reason();
+	else {
+		bootreason = get_reboot_reason();
+		if (!bootreason) {
+			bootreason = get_vm_reboot_reason();
+		}
+	}
+
+	if (!bootreason) {
+		ret = EFI_OUT_OF_RESOURCES;
+		goto out;
+	}
+
+	ret = prepend_command_line(&cmdline16, L"androidboot.bootreason=%s", bootreason);
+	if (EFI_ERROR(ret))
+		goto out;
+	ret = prepend_command_line(&cmdline16, L"androidboot.verifiedbootstate=%s",
+			boot_state_to_string(boot_state));
+	if (EFI_ERROR(ret))
+		goto out;
+
+	if (swap_guid) {
+		ret = prepend_command_line(&cmdline16, L"resume=PARTUUID=%g",
+				swap_guid);
+		if (EFI_ERROR(ret))
+			goto out;
+	}
+
+	serialport = get_serial_port();
+	if (serialport) {
+		ret = prepend_command_line(&cmdline16, L"console=%s", serialport);
+		if (EFI_ERROR(ret))
+			goto out;
+	}
+
+#ifdef USE_SBL
+        /* Append cmd_for_kernel */
+        cmd_for_kernel = get_cmd_for_kernel();
+        tmp = (char *)cmd_for_kernel;
+        while ((tmp = strchr(tmp, '\\')) != NULL) {
+                *tmp = ' ';
+                tmp++;
         }
-
-        aosp_header = (struct boot_img_hdr *)bootimage;
-        cmdline16 = get_command_line(aosp_header, boot_target);
-        if (!cmdline16) {
-                ret = EFI_OUT_OF_RESOURCES;
-                goto out;
-        }
-
-        if (aosp_header->header_version >= BOOT_HEADER_V3) {
-            struct vendor_boot_img_hdr_v3 *v3 = (struct vendor_boot_img_hdr_v3 *)vendorbootimage;
-            ret = prepend_command_line(&cmdline16, L"%a", v3->cmdline);
-        }
-
-        /* Append serial number from DMI */
-        serialno = get_serial_number();
-        if (serialno) {
-                ret = prepend_command_line(&cmdline16,
-                                L"androidboot.serialno=%a g_ffs.iSerialNumber=%a",
-                                serialno, serialno);
-                if (EFI_ERROR(ret))
-                        goto out;
-        }
-
-        if (boot_target == CHARGER) {
-                ret = prepend_command_line(&cmdline16,
-                                L"androidboot.mode=charger");
-                if (EFI_ERROR(ret))
-                        goto out;
-        }
-
-        if (is_uefi)
-                bootreason = get_boot_reason();
-        else
-                bootreason = get_reboot_reason();
-
-        if (!bootreason) {
-                ret = EFI_OUT_OF_RESOURCES;
-                goto out;
-        }
-
-        ret = prepend_command_line(&cmdline16, L"androidboot.bootreason=%s", bootreason);
-        if (EFI_ERROR(ret))
-                goto out;
-
-        ret = prepend_command_line(&cmdline16, L"androidboot.verifiedbootstate=%s",
-                                   boot_state_to_string(boot_state));
-        if (EFI_ERROR(ret))
-                goto out;
-
-        if (swap_guid) {
-                ret = prepend_command_line(&cmdline16, L"resume=PARTUUID=%g",
-                        swap_guid);
-                if (EFI_ERROR(ret))
-                        goto out;
-        }
-
-        serialport = get_serial_port();
-        if (serialport) {
-                ret = prepend_command_line(&cmdline16, L"console=%s", serialport);
-                if (EFI_ERROR(ret))
-                        goto out;
-        }
+        ret = prepend_command_line(&cmdline16, L"%a", cmd_for_kernel);
+#endif
 
 #ifndef USER
         if (get_disable_watchdog()) {
@@ -1119,146 +1500,301 @@ static EFI_STATUS setup_command_line(
         PCI_DEVICE_PATH *boot_device = get_boot_device();
         if (boot_device) {
                 CHAR16 *diskbus = NULL;
+                CHAR16* diskbus2 = NULL;
 #ifdef AUTO_DISKBUS
+#ifdef USE_SBL
+                INT32 bdf;
+                UINT32 secondary_diskbus;
+                const char *secondary_diskbus_arg;
+
+                bdf = diskbus_to_bdf(get_bootdev_diskbus());
+                if (bdf < 0) {
+                        error(L"No pci bridge found");
+                        ret = EFI_INVALID_PARAMETER;
+                        goto out;
+                }
+
+                diskbus = PoolPrint(L"%02x.%x", (bdf >> 3) & 0x1f, bdf & 0x7);
+                debug(L"pci boot device: device = %x func = %x", (bdf >> 3) & 0x1f, bdf & 0x7);
+
+                secondary_diskbus_arg = ewarg_getval("secondary_diskbus");
+                if (secondary_diskbus_arg) {
+                        INT32 bdf2;
+
+                        secondary_diskbus = (UINT32)strtoull(secondary_diskbus_arg, NULL, 16);
+                        bdf2 = diskbus_to_bdf(secondary_diskbus);
+                        if (bdf2 < 0) {
+                                error(L"No pci bridge found");
+                                ret = EFI_INVALID_PARAMETER;
+                                goto out;
+                        }
+
+                        diskbus2 = PoolPrint(L"%02x.%x", (bdf2 >> 3) & 0x1f, bdf2 & 0x7);
+                        debug(L"pci secondary boot device: device = %x func = %x", (bdf2 >> 3) & 0x1f, bdf2 & 0x7);
+                } else {
+                        debug(L"no pci secondary boot device specified");
+                }
+#else
                 diskbus = PoolPrint(L"%02x.%x", boot_device->Device, boot_device->Function);
+                debug(L"pci boot device: device = %x func = %x", boot_device->Device, boot_device->Function);
+#endif
 #else
                 diskbus = PoolPrint(L"%a", (CHAR8 *)PREDEF_DISK_BUS);
 #endif
-                StrToLower(diskbus);
-                ret = prepend_command_line(&cmdline16,
-                                           (aosp_header->header_version < 2)
-                                           ? L"androidboot.diskbus=%s"
-                                           : L"androidboot.boot_devices=pci0000:00/0000:00:%s",
-                                           diskbus);
-                FreePool(diskbus);
-                if (EFI_ERROR(ret))
-                        goto out;
-        } else
-                error(L"Boot device not found, diskbus parameter not set in the commandline!");
 
-        ret = prepend_command_line(&cmdline16, L"androidboot.bootloader=%a",
-                                   get_property_bootloader());
-        if (EFI_ERROR(ret))
-                goto out;
+		StrToLower(diskbus);
+		if (diskbus2)
+			StrToLower(diskbus2);
+
+		if (diskbus2 && aosp_header->header_version < 2) {
+			warning(L"androidboot.diskbus only support 1 device, secondary_diskbus ignored");
+			ret = prepend_command_line(&cmdline16, L"androidboot.diskbus=%s", diskbus);
+		} else if (diskbus2) {
+			ret = prepend_command_line(&cmdline16,
+					L"androidboot.boot_devices=pci0000:00/0000:00:%s,pci0000:00/0000:00:%s pci=noaer",
+					diskbus, diskbus2);
+		} else {
+			ret = prepend_command_line(&cmdline16,
+					L"androidboot.boot_devices=pci0000:00/0000:00:%s pci=noaer",
+					diskbus);
+		}
+
+		FreePool(diskbus);
+		if (diskbus2)
+			FreePool(diskbus2);
+		if (EFI_ERROR(ret))
+			goto out;
+	} else
+		error(L"Boot device not found, diskbus parameter not set in the commandline!");
+
+	if (is_live_boot() && boot_target == NORMAL_BOOT) {
+		EFI_GUID boot_uuid;
+		CHAR16 boot_uuid_str[37];
+
+		/* Wait for the live disk, not same-named partitions on an internal disk. */
+		ret = gpt_get_partition_uuid(slot_label(BOOT_LABEL), &boot_uuid,
+					     LOGICAL_UNIT_USER);
+		if (EFI_ERROR(ret)) {
+			efi_perror(ret, L"Failed to get live boot partition UUID");
+			goto out;
+		}
+
+		SPrint(boot_uuid_str, sizeof(boot_uuid_str), L"%g", &boot_uuid);
+		StrToLower(boot_uuid_str);
+		ret = prepend_command_line(&cmdline16,
+				L"androidboot.boot_part_uuid=%s", boot_uuid_str);
+		if (EFI_ERROR(ret))
+			goto out;
+	}
+
+	ret = prepend_command_line(&cmdline16, L"androidboot.bootloader=%a",
+			get_property_bootloader());
+	if (EFI_ERROR(ret))
+		goto out;
 #if defined(DYNAMIC_PARTITIONS) && defined(USE_SLOT)
-        //BOARD_USES_RECOVERY_AS_BOOT is set to true, the recovery image is built as boot.img
-        //containing the recovery’s ramdisk. command line "androidboot.force_normal_boot=1" is
-        //mandatory for normal boot.
-        if(boot_target == NORMAL_BOOT) {
-                ret = prepend_command_line(&cmdline16, L"androidboot.force_normal_boot=1");
-                if (EFI_ERROR(ret))
-                        goto out;
-        }
+	//BOARD_USES_RECOVERY_AS_BOOT is set to true, the recovery image is built as boot.img
+	//containing the recovery’s ramdisk. command line "androidboot.force_normal_boot=1" is
+	//mandatory for normal boot.
+	if(boot_target == NORMAL_BOOT) {
+		ret = prepend_command_line(&cmdline16, L"androidboot.force_normal_boot=1");
+		if (EFI_ERROR(ret))
+			goto out;
+	}
 #endif
-        ret = prepend_command_line(&cmdline16, L"androidboot.acpi_idx=%a ",
-                                   acpi_loaded_table_idx_to_string(BOOT_ACPI));
-        if (EFI_ERROR(ret))
-                goto out;
+	ret = prepend_command_line(&cmdline16, L"androidboot.acpi_idx=%a ",
+			acpi_loaded_table_idx_to_string(BOOT_ACPI));
+	if (EFI_ERROR(ret))
+		goto out;
 
-        ret = prepend_command_line(&cmdline16, L"androidboot.acpio_idx=%a ",
-                                   acpi_loaded_table_idx_to_string(ACPIO));
-        if (EFI_ERROR(ret))
-                goto out;
+	ret = prepend_command_line(&cmdline16, L"androidboot.acpio_idx=%a ",
+			acpi_loaded_table_idx_to_string(ACPIO));
+	if (EFI_ERROR(ret))
+		goto out;
 
 #ifdef HAL_AUTODETECT
-        ret = prepend_command_line(&cmdline16, L"androidboot.brand=%a "
-                                   "androidboot.name=%a androidboot.device=%a "
-                                   "androidboot.model=%a", get_property_brand(),
-                                   get_property_name(), get_property_device(),
-                                   get_property_model());
-        if (EFI_ERROR(ret))
-                goto out;
+	ret = prepend_command_line(&cmdline16, L"androidboot.brand=%a "
+			"androidboot.name=%a androidboot.device=%a "
+			"androidboot.model=%a", get_property_brand(),
+			get_property_name(), get_property_device(),
+			get_property_model());
+	if (EFI_ERROR(ret))
+		goto out;
 
-        ret = add_bootvars(bootimage, &cmdline16);
-        if (EFI_ERROR(ret))
-                goto out;
+	if (aosp_header->header_version < BOOT_HEADER_V3) {
+		ret = add_bootvars(bootimage, &cmdline16);
+		if (EFI_ERROR(ret))
+			goto out;
+	}
 #endif
 
-        ret = prepend_slot_command_line(&cmdline16, boot_target, vb_data);
-        if (EFI_ERROR(ret))
-                goto out;
-        /* append stages boottime */
-        set_boottime_stamp(TM_JMP_KERNEL);
-        construct_stages_boottime(time_str8, sizeof(time_str8));
-        time_str16 = stra_to_str(time_str8);
-        if (time_str16) {
-                ret = prepend_command_line(&cmdline16, L"androidboot.boottime=%s", time_str16);
-                if (EFI_ERROR(ret))
-                        goto out;
-        }
+	ret = prepend_slot_command_line(&cmdline16, boot_target, vb_data);
+	if (EFI_ERROR(ret))
+		goto out;
+	/* append stages boottime */
+	set_boottime_stamp(TM_JMP_KERNEL);
+#ifdef USE_SBL
+	tsc_mhz = get_tsc_mhz();
+	if (tsc_mhz == 0)
+		tsc_mhz = get_cpu_freq();
+	if (tsc_mhz != 0) {
+		tick = efiwrapper_tsc();
+		bt_us = tick  / tsc_mhz;
+		bt_ms = (UINT32)(bt_us / 1000);
 
-        if(boot_target != MEMORY)
-                vb_cmdlen = get_vb_cmdlen(vb_data);
+		debug(L"efiwarrper start time: %u ms\n", bt_ms);
+		debug(L"tsc hz: %u Mhz\n", tsc_mhz);
+		debug(L"KF resume time: %u ms", boottime_in_msec() - bt_ms);
+		set_efi_enter_point(bt_ms);
 
-        if (is_uefi) {
-            /* Documentation/x86/boot.txt: "The kernel command line can be located
-             * anywhere between the end of the setup heap and 0xA0000" */
-            cmdline_addr = 0xA0000;
+		ret = prepend_command_line(&cmdline16, L"androidboot.kf_start_tsc=%llu", tick);
+		if (EFI_ERROR(ret))
+			goto out;
+		ret = prepend_command_line(&cmdline16, L"androidboot.tsc_mhz=%uMhz", tsc_mhz);
+		if (EFI_ERROR(ret))
+			goto out;
+	}
+#endif
 
-            cmdlen = StrLen(cmdline16);
-            cmdsize = cmdlen + 1 + vb_cmdlen + 1;
-            ret = allocate_pages(AllocateMaxAddress, EfiLoaderData,
-                                 EFI_SIZE_TO_PAGES(cmdsize),
-                                 &cmdline_addr);
-            if (EFI_ERROR(ret))
-                    goto out;
-        } else {
-        /*TBD- unify cmdline buffer allocation in ABL with UEFI */
-            cmdlen = StrLen(cmdline16);
-            /* +256: for extra cmd line*/
-            cmdsize = cmdlen + vb_cmdlen + abl_cmd_len + 256;
-            cmdline_addr = (EFI_PHYSICAL_ADDRESS)((UINTN)AllocatePool(cmdsize));
-            if (cmdline_addr == 0) {
-                    ret = EFI_OUT_OF_RESOURCES;
-                    goto out;
-            }
-        }
+	construct_stages_boottime(time_str8, sizeof(time_str8));
+	time_str16 = stra_to_str(time_str8);
+	if (time_str16) {
+		ret = prepend_command_line(&cmdline16, L"androidboot.boottime=%s", time_str16);
+		if (EFI_ERROR(ret))
+			goto out;
+	}
 
-        cmdline = (CHAR8 *)(UINTN)cmdline_addr;
-        ret = str_to_stra(cmdline, cmdline16, cmdlen + 1);
-        if (EFI_ERROR(ret)) {
-                error(L"Non-ascii characters in command line");
-                free_pages(cmdline_addr, EFI_SIZE_TO_PAGES(cmdsize));
-                goto out;
-        }
+	if(boot_target != MEMORY)
+		vb_cmdlen = get_vb_cmdlen(vb_data);
+
+	cmdlen = StrLen(cmdline16);
+	if (is_uefi) {
+		cmdsize = cmdlen + 1 + vb_cmdlen + 1;
+	} else {
+		cmdsize = cmdlen + vb_cmdlen + abl_cmd_len + 256;
+	}
+
+	cmd_conf = AllocatePool(cmdsize);
+	if (cmd_conf == NULL) {
+		ret = EFI_OUT_OF_RESOURCES;
+		goto out;
+	}
+
+	ret = str_to_stra(cmd_conf, cmdline16, cmdlen + 1);
+	if (EFI_ERROR(ret)) {
+		error(L"Non-ascii characters in command line");
+		goto out;
+	}
 
         if (vb_cmdlen > 0) {
                 char *vb_cmdline;
                 vb_cmdline = get_vb_cmdline(vb_data);
-                cmdline[cmdlen] = ' ';
-                ret = memcpy_s(cmdline + cmdlen + 1, cmdsize, vb_cmdline, vb_cmdlen);
+                cmd_conf[cmdlen] = ' ';
+                ret = memcpy_s(cmd_conf + cmdlen + 1, vb_cmdlen, vb_cmdline, vb_cmdlen);
                 if (EFI_ERROR(ret)) {
-                        free_pages(cmdline_addr, EFI_SIZE_TO_PAGES(cmdsize));
                         goto out;
                 }
                 cmdlen += vb_cmdlen + 1;
-                cmdline[cmdlen] = 0;
+                cmd_conf[cmdlen] = 0;
         }
 
-        /* append command line from ABL */
+        /* Append command line from ABL */
         if (abl_cmd_len > 0)
         {
-                cmdline[cmdlen] = ' ';
-                ret = memcpy_s(cmdline + cmdlen + 1, abl_cmd_len + 1, abl_cmd_line, abl_cmd_len + 1);
+                CHAR8 *abl_console = strcasestr(abl_cmd_line, "console=");
+                if (abl_console) {
+                        abl_console += 8;
+
+                        CHAR8 *kernel_console = strcasestr(cmd_conf, "console=");
+                        if (kernel_console) {
+                                kernel_console += 8;
+
+                                if (is_same_console_type(abl_console, kernel_console)) {
+                                        // Remove kernel cmdline's console if abl cmdline contains same type of console
+                                        CHAR8 *kernel_console_end = strchr(kernel_console, ' ');
+                                        if (!kernel_console_end) {
+                                                kernel_console_end = kernel_console + strlen(kernel_console);
+                                        }
+                                        
+                                        UINTN console_entry_len = kernel_console_end - (kernel_console - 8);
+                                        memmove(kernel_console - 8, kernel_console_end, strlen(kernel_console_end) + 1);
+
+                                        cmdlen -= console_entry_len;
+                                        cmdsize -= console_entry_len;
+                                }
+                        }
+                }
+
+                cmd_conf[cmdlen] = ' ';
+                ret = memcpy_s(cmd_conf + cmdlen + 1, abl_cmd_len + 1, abl_cmd_line, abl_cmd_len + 1);
                 if (EFI_ERROR(ret)) {
-                        free_pages(cmdline_addr, EFI_SIZE_TO_PAGES(cmdsize));
                         goto out;
                 }
                 cmdlen += abl_cmd_len + 1;
-                cmdline[cmdlen] = 0;
+                cmd_conf[cmdlen] = '\0';
         }
 
-        buf = get_boot_param_hdr(bootimage);
-        buf->hdr.cmd_line_ptr = (UINT32)(UINTN)cmdline;
-        ret = EFI_SUCCESS;
-out:
-        FreePool(cmdline16);
-        if (serialport)
-                FreePool(serialport);
-        if (time_str16)
-                FreePool(time_str16);
+	if (is_uefi) {
+		/* Documentation/x86/boot.txt: "The kernel command line can be located
+		 * anywhere between the end of the setup heap and 0xA0000" */
+		cmdline_addr = 0xA0000;
 
-        return ret;
+		ret = allocate_pages(AllocateMaxAddress, EfiLoaderData,
+				EFI_SIZE_TO_PAGES(cmdsize),
+				&cmdline_addr);
+		if (EFI_ERROR(ret)) {
+			goto out;
+		}
+	} else {
+		cmdline_addr = (EFI_PHYSICAL_ADDRESS)((UINTN)AllocatePool(cmdsize));
+		if (cmdline_addr == 0) {
+			ret = EFI_OUT_OF_RESOURCES;
+			goto out;
+		}
+	}
+
+	cmdline = (CHAR8 *)(UINTN)cmdline_addr;
+
+	if (aosp_header->header_version <= BOOT_HEADER_V3) {
+		ret = memcpy_s(cmdline, cmdsize, cmd_conf, cmdsize);
+	} else {
+		if (androidcmd == NULL) {
+			ret = EFI_INVALID_PARAMETER;
+			goto out;
+		}
+		*androidcmd= AllocatePool(cmdsize);
+		if (*androidcmd == NULL) {
+			ret = EFI_OUT_OF_RESOURCES;
+			goto out;
+		}
+
+		ret = classify_cmd_parameters(cmd_conf, *androidcmd, cmdline);
+	}
+
+	if (EFI_ERROR(ret)) {
+		free_pages(cmdline_addr, EFI_SIZE_TO_PAGES(cmdsize));
+		goto out;
+	}
+
+	buf = get_boot_param_hdr(bootimage);
+	buf->hdr.cmd_line_ptr = (UINT32)(UINTN)cmdline;
+	ret = EFI_SUCCESS;
+out:
+	if (cmdline16)
+		FreePool(cmdline16);
+	if (cmd_conf)
+		FreePool(cmd_conf);
+	if (serialport)
+		FreePool(serialport);
+	if (time_str16)
+		FreePool(time_str16);
+	if (EFI_ERROR(ret) && cmdline_addr) {
+		if (is_uefi) {
+			free_pages(cmdline_addr, EFI_SIZE_TO_PAGES(cmdsize));
+		} else {
+			FreePool((void *)(UINTN)cmdline_addr);
+		}
+	}
+	return ret;
 }
 
 extern EFI_GUID GraphicsOutputProtocol;
@@ -1266,21 +1802,21 @@ extern EFI_GUID GraphicsOutputProtocol;
 
 static void setup_screen_info_from_gop(struct screen_info *pinfo)
 {
-        EFI_GRAPHICS_OUTPUT_PROTOCOL *gop;
-        EFI_STATUS ret;
+	EFI_GRAPHICS_OUTPUT_PROTOCOL *gop;
+	EFI_STATUS ret;
 
-        ret = LibLocateProtocol(&GraphicsOutputProtocol, (void **)&gop);
-        if (EFI_ERROR(ret)) {
-                debug(L"Unable to locate graphics output protocol: %r", ret);
-                return;
-        }
+	ret = LibLocateProtocol(&GraphicsOutputProtocol, (void **)&gop);
+	if (EFI_ERROR(ret)) {
+		debug(L"Unable to locate graphics output protocol: %r", ret);
+		return;
+	}
 
-        pinfo->orig_video_isVGA = VIDEO_TYPE_EFI;
-        pinfo->lfb_base = (UINT32)gop->Mode->FrameBufferBase;
-        pinfo->lfb_size = gop->Mode->FrameBufferSize;
-        pinfo->lfb_width = gop->Mode->Info->HorizontalResolution;
-        pinfo->lfb_height = gop->Mode->Info->VerticalResolution;
-        pinfo->lfb_linelength = gop->Mode->Info->PixelsPerScanLine * 4;
+	pinfo->orig_video_isVGA = VIDEO_TYPE_EFI;
+	pinfo->lfb_base = (UINT32)gop->Mode->FrameBufferBase;
+	pinfo->lfb_size = gop->Mode->FrameBufferSize;
+	pinfo->lfb_width = gop->Mode->Info->HorizontalResolution;
+	pinfo->lfb_height = gop->Mode->Info->VerticalResolution;
+	pinfo->lfb_linelength = gop->Mode->Info->PixelsPerScanLine * 4;
 }
 
 static EFI_STATUS handover_kernel(CHAR8 *bootimage, EFI_HANDLE parent_image)
@@ -1397,7 +1933,7 @@ static EFI_STATUS android_install_acpi_table(VOID)
         EFI_STATUS ret = EFI_SUCCESS;
 
         for (int i = 0; acpi_part_names[i] != NULL; i++) {
-                ret = install_acpi_table_from_partitions(NULL, acpi_part_names[i]);
+                ret = install_acpi_table_from_partitions(NULL, 0, acpi_part_names[i]);
                 if (EFI_ERROR(ret)) {
                         efi_perror(ret, L"Failed to install acpi table from %a image",
                                    acpi_part_names[i]);
@@ -1430,7 +1966,7 @@ EFI_STATUS android_image_load_partition(
 
         debug(L"Reading boot image header");
         ret = uefi_call_wrapper(gpart.dio->ReadDisk, 5, gpart.dio, MediaId,
-                                partition_start,
+                                vm_offset + partition_start,
                                 sizeof(aosp_header), &aosp_header);
         if (EFI_ERROR(ret)) {
                 efi_perror(ret, L"ReadDisk (header)");
@@ -1447,7 +1983,7 @@ EFI_STATUS android_image_load_partition(
                 return EFI_OUT_OF_RESOURCES;
 
         debug(L"Reading full boot image (%d bytes)", img_size);
-        ret = uefi_call_wrapper(gpart.dio->ReadDisk, 5, gpart.dio, MediaId, partition_start,
+        ret = uefi_call_wrapper(gpart.dio->ReadDisk, 5, gpart.dio, MediaId, partition_start + vm_offset,
                                 img_size, bootimage);
         if (EFI_ERROR(ret)) {
                 efi_perror(ret, L"ReadDisk");
@@ -1494,11 +2030,13 @@ EFI_STATUS android_image_load_file(
                         &SimpleFileSystemProtocol, (void **)&drive);
         if (EFI_ERROR(ret)) {
                 efi_perror(ret, L"HandleProtocol (SimpleFileSystemProtocol)");
+                FreePool(path);
                 return ret;
         }
         ret = uefi_call_wrapper(drive->OpenVolume, 2, drive, &root);
         if (EFI_ERROR(ret)) {
                 efi_perror(ret, L"OpenVolume");
+                FreePool(path);
                 return ret;
         }
 
@@ -1508,11 +2046,14 @@ EFI_STATUS android_image_load_file(
                         EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
         if (EFI_ERROR(ret)) {
                 efi_perror(ret, L"Open");
+                FreePool(path);
                 return ret;
         }
         fileinfo = AllocatePool(buffersize);
-        if (!fileinfo)
+        if (!fileinfo) {
+                FreePool(path);
                 return EFI_OUT_OF_RESOURCES;
+        }
 
         ret = uefi_call_wrapper(imagefile->GetInfo, 4, imagefile,
                         &EfiFileInfoId, &buffersize, fileinfo);
@@ -1521,8 +2062,11 @@ EFI_STATUS android_image_load_file(
                  * the request */
                 FreePool(fileinfo);
                 fileinfo = AllocatePool(buffersize);
-                if (!fileinfo)
+                if (!fileinfo) {
+                        FreePool(path);
                         return EFI_OUT_OF_RESOURCES;
+                }
+                
                 ret = uefi_call_wrapper(imagefile->GetInfo, 4, imagefile,
                         &EfiFileInfoId, &buffersize, fileinfo);
         }
@@ -1590,6 +2134,7 @@ out:
         }
 
 out_free:
+        FreePool(path);
         FreePool(fileinfo);
         if (ret == EFI_SUCCESS) {
                 *bootimage_p = bootimage;
@@ -1603,6 +2148,7 @@ out_free:
 EFI_STATUS android_image_start_buffer(
                 IN EFI_HANDLE parent_image,
                 IN VOID *bootimage,
+                IN VOID *initbootimage,
                 IN VOID *vendorbootimage,
                 IN enum boot_target boot_target,
                 IN UINT8 boot_state,
@@ -1613,6 +2159,7 @@ EFI_STATUS android_image_start_buffer(
         struct boot_img_hdr *aosp_header;
         struct boot_params *buf;
         void *parameter = NULL;
+        UINT8 *androidcmd= NULL;
         EFI_STATUS ret;
         BOOLEAN use_ramdisk = TRUE;
         if (!bootimage)
@@ -1661,25 +2208,32 @@ EFI_STATUS android_image_start_buffer(
                      boot_target,
                      parameter,
                      boot_state,
-                     vb_data
+                     vb_data,
+                     &androidcmd
                      );
 
 
         if (EFI_ERROR(ret)) {
                 efi_perror(ret, L"setup_command_line");
+                if (androidcmd != NULL)
+                        FreePool(androidcmd);
                 return ret;
         }
 #ifndef DYNAMIC_PARTITIONS
         use_ramdisk = !recovery_in_boot_partition() || boot_target == RECOVERY || boot_target == MEMORY;
 #endif
         if (use_ramdisk) {
-                ret = setup_ramdisk(bootimage, vendorbootimage);
+                ret = setup_ramdisk(bootimage, initbootimage, vendorbootimage, androidcmd);
                 if (EFI_ERROR(ret)) {
                         efi_perror(ret, L"setup_ramdisk");
+                        if (androidcmd != NULL)
+                                FreePool(androidcmd);
                         goto out_cmdline;
                 }
         }
 
+        if (androidcmd != NULL)
+                FreePool(androidcmd);
         debug(L"Loading the kernel");
         ret = handover_kernel(bootimage, parent_image);
         efi_perror(ret, L"handover_kernel");
@@ -1698,7 +2252,7 @@ out_cmdline:
 #if DEBUG_MESSAGES
 VOID dump_bcb(IN struct bootloader_message *bcb)
 {
-        if (bcb->command && bcb->status)
+        if (bcb)
                 debug(L"BCB: cmd '%a' status '%a'", bcb->command, bcb->status);
 }
 #else
@@ -1722,7 +2276,7 @@ EFI_STATUS read_bcb(
         debug(L"Reading BCB");
         ret = uefi_call_wrapper(gpart.dio->ReadDisk, 5, gpart.dio,
                                 gpart.bio->Media->MediaId,
-                                partition_start, sizeof(*bcb), bcb);
+                                vm_offset + partition_start, sizeof(*bcb), bcb);
         if (EFI_ERROR(ret)) {
                 efi_perror(ret, L"ReadDisk (bcb)");
                 return ret;
@@ -1753,7 +2307,7 @@ EFI_STATUS write_bcb(
         debug(L"Writing BCB");
         ret = uefi_call_wrapper(gpart.dio->WriteDisk, 5, gpart.dio,
                                 gpart.bio->Media->MediaId,
-                                partition_start, sizeof(*bcb), bcb);
+				vm_offset + partition_start, sizeof(*bcb), bcb);
         if (EFI_ERROR(ret)) {
                 efi_perror(ret, L"WriteDisk (bcb)");
                 return ret;

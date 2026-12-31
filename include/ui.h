@@ -62,6 +62,7 @@ EFI_STATUS ui_image_draw(ui_image_t *image, UINTN x, UINTN y);
 EFI_STATUS ui_image_draw_scale(ui_image_t *image, UINTN x,
 			       UINTN y, UINTN width, UINTN height);
 ui_image_t *ui_image_get(const char *name);
+ui_image_t *ui_vendor_image_get(void);
 
 /* Font */
 typedef struct ui_font {

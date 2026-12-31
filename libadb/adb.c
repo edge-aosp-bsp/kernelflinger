@@ -141,7 +141,8 @@ static void adb_read_msg_payload()
 /* ADB commands */
 static void cmd_unsupported(adb_pkt_t *pkt)
 {
-	char cmd[5] = { '\0', '\0', '\0', '\0', '\0' };
+	char cmd[5];
+
 	*(UINT32 *)cmd = pkt->msg.command;
 	*(UINT32 *)cmd = MKID(cmd[0], cmd[1], cmd[2], cmd[3]);
 
@@ -420,11 +421,13 @@ EFI_STATUS adb_init()
 	return transport_start(adb_read_msg, adb_process_rx, adb_process_tx);
 }
 
-EFI_STATUS adb_run()
+EFI_STATUS adb_run(UINT32 *state)
 {
 	EFI_STATUS ret;
 
-	ret = transport_run();
+	if(state)
+		*state = 1;
+	ret = transport_run(NULL);
 	if (EFI_ERROR(ret) && ret != EFI_TIMEOUT) {
 		efi_perror(ret, L"Error occurred during USB run");
 		return ret;

@@ -97,10 +97,14 @@ extern const EFI_GUID fastboot_guid;
 #define TOS_LABEL		L"tos"
 #define VBMETA_LABEL		L"vbmeta"
 #define PRODUCT_LABEL		L"product"
+#define PRIMARY_LABEL		L"primary"
 #ifdef DYNAMIC_PARTITIONS
 #define SUPER_LABEL		L"super"
 #endif
 
+#define ACPI_BASE_ADDRESS 0x1800
+#define WDT_CTL_OFFSET 0x54
+#define R_ACPI_IO_OC_WDT_CTL (ACPI_BASE_ADDRESS+WDT_CTL_OFFSET)
 /*labels to trigger IFWI self update. Only for ABL*/
 #define IFWI_CAPSULE_UPDATE	L"IfwiCapsuleUpdate"
 
@@ -151,6 +155,10 @@ EFI_STATUS erase_efivars(VOID);
 #endif
 EFI_STATUS set_reboot_reason(CHAR16 *reboot_reason);
 CHAR16 *get_reboot_reason();
+#ifdef USE_SBL
+const char *ewarg_getval(const char *name);
+const char *get_cmd_for_kernel();
+#endif
 BOOLEAN is_reboot_reason(CHAR16 *reason);
 VOID del_reboot_reason();
 
@@ -171,5 +179,9 @@ EFI_STATUS set_efi_loaded_slot(UINT8 slot);
 EFI_STATUS get_efi_loaded_slot(UINT8 *slot);
 EFI_STATUS set_efi_loaded_slot_failed(UINT8 slot, EFI_STATUS error);
 EFI_STATUS get_efi_loaded_slot_failed(UINT8 slot, EFI_STATUS *error);
+
+#ifdef DEBUG_GENERATE_RANDOM_SERIAL_NUM
+char *generate_random_serial_number(void);
+#endif /* DEBUG_GENERATE_RANDOM_SERIAL_NUM */
 
 #endif /* _VARS_H_ */

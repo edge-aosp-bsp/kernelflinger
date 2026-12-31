@@ -62,8 +62,6 @@ static ui_textarea_t *default_textarea = NULL;
 static UINTN default_textarea_x;
 static UINTN default_textarea_y;
 
-static const char *VENDOR_IMG_NAME = "splash_intel";
-
 static int get_hold_key_stall_time(void)
 {
 	EFI_STATUS ret;
@@ -194,16 +192,14 @@ EFI_STATUS ui_display_vendor_splash(VOID)
 	ui_clear_screen();
 
 	/* Vendor splash */
-	vendor = ui_image_get(VENDOR_IMG_NAME);
+	vendor = ui_vendor_image_get();
 	if (!vendor) {
-		efi_perror(EFI_UNSUPPORTED, L"Unable to get '%a' image",
-			   VENDOR_IMG_NAME);
+		efi_perror(EFI_UNSUPPORTED, L"Unable to get vendor logo");
 		return EFI_UNSUPPORTED;
 	}
 
 	if (!vendor->width || !vendor->height) {
-		efi_perror(EFI_UNSUPPORTED, L"'%a' image has invalid dimensions",
-			   VENDOR_IMG_NAME);
+		efi_perror(EFI_UNSUPPORTED, L"Vendor logo has invalid dimensions");
 		return EFI_UNSUPPORTED;
 	}
 
@@ -627,11 +623,11 @@ void ui_bilinear_scale(unsigned char *s, unsigned char *d,
 			int y1 = y;
 			int y2 = y1 + 1;
 			for (k = 0; k < depth; k++) {
-				d[j * depth + i * dx * depth + k] = (1 / ((x2 - x1) * (y2 - y1))) *
+				d[j * depth + i * dx * depth + k] =(int)((1 / ((x2 - x1) * (y2 - y1))) *
 					(s[x1 * depth + y1 * sx + k] * (x2 - x) * (y2 - y) +
 					 s[x2 * depth + y1 * sx + k] * (x - x1) * (y2 - y) +
 					 s[x1 * depth + y2 * sx + k] * (x2 - x) * (y - y1) +
-					 s[x2 * depth + y2 * sx + k] * (x - x1) * (y - y1));
+					 s[x2 * depth + y2 * sx + k] * (x - x1) * (y - y1)));
 			}
 		}
 }

@@ -45,28 +45,23 @@
 #include "fastboot_ui.h"
 #include "gpt.h"
 #include "authenticated_action.h"
-
 #include "fastboot_oem.h"
 #include "fastboot_flashing.h"
 #include "intel_variables.h"
 #include "text_parser.h"
 #include "libavb/libavb.h"
 #include "libavb_user/uefi_avb_ops.h"
-#ifdef USE_TPM
 #include "tpm2_security.h"
-#endif
 #include "security.h"
 #include "vars.h"
 #include "security_interface.h"
-
+#include "fatfs.h"
 #define OFF_MODE_CHARGE		"off-mode-charge"
 #define CRASH_EVENT_MENU	"crash-event-menu"
 #define SLOT_FALLBACK		"slot-fallback"
 
 static cmdlist_t cmdlist;
-#ifdef USE_TPM
 static cmdlist_t cmdlist_fuse;
-#endif
 
 static EFI_STATUS fastboot_oem_publish(void)
 {
@@ -188,6 +183,46 @@ static void cmd_oem_reboot(INTN argc, CHAR8 **argv)
 	fastboot_reboot(bt, L"Rebooting to requested target ...");
 }
 
+#ifdef USE_SBL
+UINT32 IoRead32(IN UINTN Port)
+{
+  UINT32   Data;
+
+  __asm__ __volatile__ ("inl %w1,%0" : "=a" (Data) : "d" ((UINT16)Port));
+
+  return Data;
+}
+
+UINT32 IoWrite32(IN UINTN Port, IN UINT32 Value)
+{
+    __asm__ __volatile__ ("outl %0,%w1" : : "a" (Value), "d" ((UINT16)Port));
+    return Value;
+}
+
+static void cmd_oem_fw_update(INTN argc, CHAR8 **argv){
+
+	UINT32 wdt_ctl = 0;
+    UINT32 ret;
+	CHAR8 *argvv;
+	if (argc != 1) {
+		fastboot_fail("Invalid parameter");
+		return;
+	}
+	argvv = argv[0];
+	debug(L"start %s", argvv);
+	wdt_ctl = IoRead32(R_ACPI_IO_OC_WDT_CTL);
+	debug(L"ioread: %x",wdt_ctl);
+	wdt_ctl |= 0x00010000;
+	ret = IoWrite32(R_ACPI_IO_OC_WDT_CTL,wdt_ctl);
+	if (ret != wdt_ctl) {
+		debug(L"write WDT Control error");
+		fastboot_fail("write WDT(%x) Control %x",R_ACPI_IO_OC_WDT_CTL, ret);
+		return;
+	}
+	debug(L"update wdt_ctl: %x",wdt_ctl);
+	fastboot_okay("");
+}
+#else
 static void cmd_oem_fw_update(INTN argc, CHAR8 **argv)
 {
 	EFI_STATUS ret;
@@ -217,7 +252,7 @@ static void cmd_oem_fw_update(INTN argc, CHAR8 **argv)
 
 	fastboot_okay("");
 }
-
+#endif
 static void cmd_oem_garbage_disk(__attribute__((__unused__)) INTN argc,
 				 __attribute__((__unused__)) CHAR8 **argv)
 {
@@ -248,7 +283,9 @@ static struct oem_hash {
 #endif
 	{ TOS_LABEL,		get_boot_image_hash,	TRUE },
 #endif
+#ifndef USE_SBL
 	{ BOOTLOADER_LABEL,	get_bootloader_hash,	FALSE },
+#endif
 	{ VBMETA_LABEL,		get_vbmeta_image_hash,	FALSE },
 #ifdef DYNAMIC_PARTITIONS
 	{ SUPER_LABEL,		get_super_image_hash,	TRUE }
@@ -402,10 +439,12 @@ static void cmd_oem_set_storage(INTN argc, CHAR8 **argv)
 
 	set_device_security_info(NULL);
 
-#ifdef USE_TPM
-	if (!is_live_boot())
-		tpm2_init();
-#endif
+	if (!is_live_boot() && (tee_tpm || andr_tpm)) {
+		if (tee_tpm)
+			tee_tpm2_init();
+		else if (andr_tpm)
+			tpm2_init();
+	}
 
 	ret = gpt_refresh();
 	if (EFI_ERROR(ret)) {
@@ -581,7 +620,6 @@ static void cmd_oem(INTN argc, CHAR8 **argv)
 	fastboot_run_cmd(cmdlist, (char *)argv[1], argc - 1, argv + 1);
 }
 
-#ifdef USE_TPM
 #ifndef USER
 static void cmd_oem_tpm_show_index(INTN argc, __attribute__((__unused__)) CHAR8 **argv)
 {
@@ -712,7 +750,41 @@ static void cmd_fuse_tpm2_provision_trusty_seed(INTN argc, __attribute__((__unus
 	fastboot_okay("");
 }
 
-#endif
+static CHAR16 *saved_vm_label;
+static void cmd_oem_set_vm(INTN argc, CHAR8 **argv)
+{
+	EFI_STATUS ret;
+	CHAR16 *part_label;
+	struct gpt_partition_interface part;
+
+	if (argc != 2) {
+		fastboot_fail("Invalid parameter");
+		return;
+	}
+
+	part_label = stra_to_str(argv[1]);
+
+	/* Check if part_label exist*/
+	set_hard_disk();
+	ret = gpt_get_partition_by_label(part_label, &part, LOGICAL_UNIT_USER);
+	if (EFI_ERROR(ret)) {
+		error(L"Failed to find '%s' partition", part_label);
+		fastboot_fail("Unable to find partition '%s' on disk", part_label);
+		FreePool(part_label);
+		return ;
+	}
+	saved_vm_label = part_label;
+	set_vm(part_label);
+
+	fastboot_okay("");
+}
+
+static void cmd_oem_unset_vm(__attribute__((__unused__)) INTN argc, __attribute__((__unused__)) CHAR8 **argv)
+{
+	set_hard_disk();
+	FreePool(saved_vm_label);
+	fastboot_okay("");
+}
 
 static struct fastboot_cmd COMMANDS[] = {
 	{ OFF_MODE_CHARGE,		LOCKED,		cmd_oem_off_mode_charge  },
@@ -735,23 +807,21 @@ static struct fastboot_cmd COMMANDS[] = {
 #endif
 	{ "get-hashes",			LOCKED,		cmd_oem_gethashes  },
 	{ "get-provisioning-logs",	LOCKED,		cmd_oem_get_logs },
-#ifdef USE_TPM
+	{ "setvm",			LOCKED,		cmd_oem_set_vm },
+	{ "unsetvm",			LOCKED,		cmd_oem_unset_vm },
 #ifndef USER
 	{ "tpm-show-index",		LOCKED,		cmd_oem_tpm_show_index },
 	{ "tpm-delete-index",		LOCKED,		cmd_oem_tpm_delete_index },
 #endif // USER
 	{ "fuse",			LOCKED,		cmd_fuse }
-#endif
 };
 
-#ifdef USE_TPM
 static struct fastboot_cmd COMMANDS_FUSE[] = {
 	{ "vbmeta-key-hash",		UNLOCKED,	cmd_fuse_vbmeta_key_hash },
 	{ "bootloader-policy",		UNLOCKED,	cmd_fuse_bootloader_policy },
 	{ "lock-tpm2-owner",		UNLOCKED,	cmd_fuse_tpm2_lock_owner },
 	{ "provision-trusty-seed",	UNLOCKED,	cmd_fuse_tpm2_provision_trusty_seed }
 };
-#endif
 
 static struct fastboot_cmd oem = { "oem", LOCKED, cmd_oem };
 
@@ -770,13 +840,13 @@ EFI_STATUS fastboot_oem_init(void)
 			return ret;
 	}
 
-#ifdef USE_TPM
-	for (i = 0; i < ARRAY_SIZE(COMMANDS_FUSE); i++) {
-		ret = fastboot_register_into(&cmdlist_fuse, &COMMANDS_FUSE[i]);
-		if (EFI_ERROR(ret))
-			return ret;
+	if (andr_tpm) {
+		for (i = 0; i < ARRAY_SIZE(COMMANDS_FUSE); i++) {
+			ret = fastboot_register_into(&cmdlist_fuse, &COMMANDS_FUSE[i]);
+			if (EFI_ERROR(ret))
+				return ret;
+		}
 	}
-#endif
 
 	fastboot_register(&oem);
 
@@ -786,9 +856,7 @@ EFI_STATUS fastboot_oem_init(void)
 void fastboot_oem_free(void)
 {
 	fastboot_cmdlist_unregister(&cmdlist);
-
-#ifdef USE_TPM
-	fastboot_cmdlist_unregister(&cmdlist_fuse);
-#endif
+	if (andr_tpm)
+		fastboot_cmdlist_unregister(&cmdlist_fuse);
 
 }

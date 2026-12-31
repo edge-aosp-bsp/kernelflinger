@@ -32,6 +32,7 @@
  */
 #include <efi.h>
 #include <efiapi.h>
+#include "timer.h"
 
 #include "vars.h"
 #include "ui.h"
@@ -41,9 +42,7 @@
 #include "life_cycle.h"
 #include "storage.h"
 #include "security.h"
-#ifdef USE_TPM
 #include "tpm2_security.h"
-#endif
 
 #define OFF_MODE_CHARGE		L"off-mode-charge"
 #define OEM_LOCK		L"OEMLock"
@@ -66,6 +65,8 @@
 
 #define ANDROID_PROP_VALUE_MAX	92
 #define REBOOT_REASON_MAX 	64
+#define SBL_RESET_REASON "reset"
+#define CMD_FOR_KERNEL   "cmd_for_kernel"
 
 /* Default maximum number of watchdog resets in a row before the crash
  * event menu is displayed. */
@@ -252,6 +253,7 @@ static EFI_STATUS read_device_state_efi(UINT8 *state)
 	}
 	if (!dsize) {
 		error(L"Read device state from EFI variable, but data size is 0");
+		FreePool(stored_state);
 		ret = EFI_COMPROMISED_DATA;
 		return ret;
 	}
@@ -292,11 +294,14 @@ enum device_state get_current_state(void)
 			current_state = UNLOCKED;
 			goto exit;
 		}
-#ifdef USE_TPM
-		ret = read_device_state_tpm2(&stored_state);
-#else
-		ret = read_device_state_efi(&stored_state);
-#endif
+
+		if (tee_tpm)
+			ret = tee_read_device_state_tpm2(&stored_state);
+		else if (andr_tpm)
+			ret = read_device_state_tpm2(&stored_state);
+		else
+			ret = read_device_state_efi(&stored_state);
+
 		if (ret == EFI_NOT_FOUND && !is_boot_device_virtual()) {
 			set_provisioning_mode(FALSE);
 
@@ -325,8 +330,13 @@ enum device_state get_current_state(void)
 
 		/* If we can't read the state, be safe and assume locked. */
 		if (EFI_ERROR(ret)) {
+#ifdef USER
 			current_state = LOCKED;
-			efi_perror(ret, L"Read device state failed, assuming locked");
+			efi_perror(ret, L"Read device state failed, assuming locked in user build");
+#else
+			current_state = UNLOCKED;
+			efi_perror(ret, L"Read device state failed, assuming unlocked in userdebug build");
+#endif
 			goto exit;
 		}
 
@@ -359,11 +369,12 @@ EFI_STATUS set_current_state(enum device_state state)
 	}
 
 	if (!is_live_boot()) {
-#ifdef USE_TPM
-		ret = write_device_state_tpm2(stored_state);
-#else
-		ret = write_device_state_efi(stored_state);
-#endif
+		if (tee_tpm)
+			ret = tee_write_device_state_tpm2(stored_state);
+		else if (andr_tpm)
+			ret = write_device_state_tpm2(stored_state);
+		else
+			ret = write_device_state_efi(stored_state);
 	}
 	if (EFI_ERROR(ret)) {
 		efi_perror(ret, L"Failed to set device state to %d", stored_state);
@@ -385,28 +396,28 @@ EFI_STATUS refresh_current_state(void)
 
 BOOLEAN device_need_locked(void)
 {
-#ifndef USE_TPM
 	UINT8 stored_state;
 	EFI_STATUS ret = EFI_SUCCESS;
-#endif
 
 	if (is_live_boot())
 		return FALSE;
 
-#ifdef USE_TPM
-	return tpm2_bootloader_need_init();
-#else
+	if (tee_tpm)
+		return tee_tpm2_bootloader_need_init();
+	if (andr_tpm)
+		return tpm2_bootloader_need_init();
+	else {
 
-	ret = read_device_state_efi(&stored_state);
-	if (EFI_NOT_FOUND == ret)
-		return TRUE;
+		ret = read_device_state_efi(&stored_state);
+		if (EFI_NOT_FOUND == ret)
+			return TRUE;
 
-	if (EFI_ERROR(ret)) {
-		efi_perror(ret, L"Read device state failed, assuming locked");
+		if (EFI_ERROR(ret)) {
+			efi_perror(ret, L"Read device state failed, assuming locked");
+		}
+
+		return FALSE;
 	}
-
-	return FALSE;
-#endif
 }
 
 #ifndef USER
@@ -431,7 +442,7 @@ EFI_STATUS erase_efivars(VOID)
 	EFI_STATUS ret;
 	UINTN bufsize, namesize;
 	CHAR16 *name;
-	EFI_GUID guid;
+	EFI_GUID guid = {0};
 	UINTN i;
 
 	bufsize = 64;		/* Initial size large enough to handle
@@ -545,10 +556,14 @@ EFI_STATUS get_watchdog_status(UINT8 *counter, EFI_TIME *time)
 	if (EFI_ERROR(ret))
 		return ret;
 
-	if (size != sizeof(*time))
+	if (size != sizeof(*time)) {
+		FreePool(tmp);
 		return EFI_COMPROMISED_DATA;
+	}
 
-	return memcpy_s(time, sizeof(*time), tmp, size);
+	ret = memcpy_s(time, sizeof(*time), tmp, size);
+	FreePool(tmp);
+	return ret;
 }
 
 EFI_STATUS reset_watchdog_status(VOID)
@@ -793,17 +808,27 @@ char *get_device_id(void)
 
 char *get_serialno_var()
 {
-	CHAR8 *data;
+	CHAR8 *data = NULL;
 	EFI_STATUS ret;
-	UINTN size;
+	UINTN size = 0;
+	BOOLEAN dataFreeable = FALSE;
 
 	ret = get_efi_variable(&loader_guid, SERIAL_NUM_VAR, &size, (VOID **)&data,NULL);
-	if (EFI_ERROR(ret) || !data || !size)
+
+	if (!EFI_ERROR(ret) && data && size) {
+		dataFreeable = TRUE;
+	} else {
+		if (data) {
+			FreePool(data);
+		}
 		return NULL;
+	}
+
 	if (data[size - 1] != '\0') {
 		FreePool(data);
 		return NULL;
 	}
+
 	return (char *)data;
 }
 
@@ -811,8 +836,13 @@ char *get_serialno_var()
  * ^[a-zA-Z0-9](6,20)$  */
 char *get_serial_number(void)
 {
+	EFI_STATUS ret;
 	static char bios_serialno[SERIALNO_MAX_SIZE + 1];
+#ifndef DEBUG_GENERATE_RANDOM_SERIAL_NUM
 	static char serialno[SERIALNO_MAX_SIZE + 1];
+#else
+	char *serialno = generate_random_serial_number();
+#endif
 	char *pos;
 	unsigned int zeroes = 0;
 	UINTN len;
@@ -841,7 +871,7 @@ char *get_serial_number(void)
 		goto bad;
 	}
 
-	efi_snprintf((CHAR8*)serialno, SERIALNO_MAX_SIZE, (CHAR8*) "%a", bios_serialno);
+	efi_snprintf((CHAR8*)serialno, SERIALNO_MAX_SIZE + 1, (CHAR8*) "%a", bios_serialno);
 
 	for (pos = serialno; *pos; pos++) {
 		/* Replace foreign characters with zeroes */
@@ -867,9 +897,18 @@ char *get_serial_number(void)
 
 	return serialno;
 bad:
-	strncpy_s((CHAR8 *)serialno, sizeof(serialno), (CHAR8 *)"00badbios00badbios00", SERIALNO_MAX_SIZE);
+	ret = strncpy_s((CHAR8 *)serialno, sizeof(serialno), (CHAR8 *)"00badbios00badbios00", SERIALNO_MAX_SIZE);
+	if (EFI_ERROR(ret))
+		return NULL;
+
 	return serialno;
 }
+
+#ifdef USE_SBL
+const char *get_cmd_for_kernel(){
+    return ewarg_getval(CMD_FOR_KERNEL);
+}
+#endif
 
 CHAR16 *get_reboot_reason()
 {
@@ -957,10 +996,13 @@ EFI_STATUS read_efi_rollback_index(UINTN rollback_index_slot, uint64_t* out_roll
 	}
 	debug(L"Success to read EFI variable %s: 0x%llx ", name, *(uint64_t *)data);
 
-	if (size != sizeof(*out_rollback_index))
+	if (size != sizeof(*out_rollback_index)) {
+		FreePool(data);
 		return EFI_COMPROMISED_DATA;
+	}
 
 	*out_rollback_index = *(uint64_t *)data;
+	FreePool(data);
 
 	return EFI_SUCCESS;
 }
@@ -1017,9 +1059,55 @@ EFI_STATUS get_efi_loaded_slot_failed(UINT8 slot, EFI_STATUS *error)
 
 	if (size != sizeof(error)) {
 		debug(L"The sizeof %s is not %d", name, size);
+		FreePool(data);
 		return EFI_COMPROMISED_DATA;
 	}
 	*error = *((EFI_STATUS *)data);
 	FreePool(data);
 	return EFI_SUCCESS;
 }
+
+#ifdef DEBUG_GENERATE_RANDOM_SERIAL_NUM
+/**
+ * Generate a random serial number using hardware RNG
+ *
+ * @return Pointer to static buffer containing random serial number
+ *         Format: 20 hexadecimal characters (e.g., "a3f5c8d9e1b2047f6c81")
+ */
+char *generate_random_serial_number(void)
+{
+	static char random_serial[SERIALNO_MAX_SIZE + 1];
+	CHAR8 random_bytes[SERIALNO_MAX_SIZE / 2]; // 10 bytes -> 20 hex chars
+	EFI_STATUS ret;
+	UINTN i;
+	debug(L"BNK: Generated random serial: entry");
+
+	// Check if already generated
+	if (random_serial[0] != '\0')
+		return random_serial;
+
+	// Generate random bytes using RDRAND
+	debug(L"BNK: Generated random serial:using RDRAND");
+	ret = generate_random_numbers(random_bytes, sizeof(random_bytes));
+	if (EFI_ERROR(ret)) {
+		error(L"Failed to generate random serial: CPU doesn't support RDRAND");
+
+		// Fallback: Use timestamp-based pseudo-random
+		UINT64 timestamp = rdtsc();
+		efi_snprintf((CHAR8*)random_serial, sizeof(random_serial),
+		             (CHAR8*)"TS%018llx", timestamp);
+	        debug(L"BNK: Generated random serial: %a", random_serial);
+		return random_serial;
+	}
+
+	// Convert random bytes to hexadecimal string
+	for (i = 0; i < sizeof(random_bytes); i++) {
+		efi_snprintf((CHAR8*)&random_serial[i * 2], 3,
+		             (CHAR8*)"%02x", (unsigned char)random_bytes[i]);
+	}
+	random_serial[SERIALNO_MAX_SIZE] = '\0';
+
+	debug(L"BNK: Generated random serial: %a", random_serial);
+	return random_serial;
+}
+#endif /* DEBUG_GENERATE_RANDOM_SERIAL_NUM */

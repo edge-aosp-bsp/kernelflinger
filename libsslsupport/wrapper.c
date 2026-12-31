@@ -1,6 +1,7 @@
 #include <efi.h>
 #include <efilib.h>
 #include <lib.h>
+#include <stdint.h>
 #include "openssl_support.h"
 
 FILE  *__sF = NULL;
@@ -399,11 +400,11 @@ struct tm
 	char *tm_zone;		/* Timezone abbreviation.  */
 };
 
-struct tm *gmtime_r(const time_t *timep, struct tm *tmp)
+struct tm *gmtime_r(const int64_t *timep, struct tm *tmp)
 	__attribute__((weak));
-struct tm *gmtime_r(const time_t *timep, struct tm *tmp)
+struct tm *gmtime_r(const int64_t *timep, struct tm *tmp)
 {
-	time_t tdays;
+	int64_t tdays;
 	int idays;  /* unsigned would be so 2003 */
 	long long rem;
 	int y;
@@ -411,18 +412,17 @@ struct tm *gmtime_r(const time_t *timep, struct tm *tmp)
 
 	y = EPOCH_YEAR;
 	tdays = *timep / SECSPERDAY;
-	rem = *timep - tdays * SECSPERDAY;
+	rem = (long long) (*timep - tdays * SECSPERDAY);
 	while (tdays < 0 || tdays >= year_lengths[isleap(y)]) {
 		int newy;
-		time_t tdelta;
+		int64_t tdelta;
 		int idelta;
 		int leapdays;
 
 		tdelta = tdays / DAYSPERLYEAR;
-		if (! ((! TYPE_SIGNED(time_t) || INT_MIN <= tdelta)
-		       && tdelta <= INT_MAX))
+		if (tdelta < INT_MIN || tdelta > INT_MAX)
 			return NULL;
-		idelta = tdelta;
+		idelta = (int)tdelta;
 		if (idelta == 0)
 			idelta = (tdays < 0) ? -1 : 1;
 		newy = y;
@@ -430,7 +430,7 @@ struct tm *gmtime_r(const time_t *timep, struct tm *tmp)
 			return NULL;
 		leapdays = leaps_thru_end_of(newy - 1) -
 			leaps_thru_end_of(y - 1);
-		tdays -= ((time_t) newy - y) * DAYSPERNYEAR;
+		tdays -= (int64_t) (((int64_t) newy - y) * DAYSPERNYEAR);
 		tdays -= leapdays;
 		y = newy;
 	}
@@ -439,7 +439,7 @@ struct tm *gmtime_r(const time_t *timep, struct tm *tmp)
 
 		seconds = tdays * SECSPERDAY;
 		tdays = seconds / SECSPERDAY;
-		rem += seconds - tdays * SECSPERDAY;
+		rem += seconds - (long long) tdays * SECSPERDAY;
 	}
 	 /* Given the range, we can now fearlessly cast... */
 	idays = tdays;
@@ -528,12 +528,15 @@ static UINTN CumulativeDays[2][14] = {
 	}
 };
 
-time_t time(time_t *timer)
+int64_t time(int64_t *timer)
 	__attribute__((weak));
-time_t time(time_t *timer)
+int64_t time(int64_t *timer)
 {
-	EFI_TIME  Time;
+	EFI_TIME  Time = {0};
 	UINTN     Year;
+
+	/* Defaultly set timezone as EFI_UNSPECIFIED_TIMEZONE */
+	Time.TimeZone = EFI_UNSPECIFIED_TIMEZONE;
 
 	/* Get the current time and date information */
 	uefi_call_wrapper(RT->GetTime, 2, &Time, NULL);
@@ -541,16 +544,16 @@ time_t time(time_t *timer)
 	/* Years Handling
 	 * UTime should now be set to 00:00:00 on Jan 1 of the current year. */
 	for (Year = 1970, *timer = 0; Year != Time.Year; Year++)
-		*timer = *timer + (time_t)(CumulativeDays[isleap(Year)][13] * SECSPERDAY);
+		*timer = *timer + (int64_t)(CumulativeDays[isleap(Year)][13] * SECSPERDAY);
 
 	/* Add in number of seconds for current Month, Day, Hour, Minute, Seconds, and TimeZone adjustment */
 	*timer = *timer +
-		(time_t)((Time.TimeZone != EFI_UNSPECIFIED_TIMEZONE) ? (Time.TimeZone * 60) : 0) +
-		(time_t)(CumulativeDays[isleap(Time.Year)][Time.Month] * SECSPERDAY) +
-		(time_t)(((Time.Day > 0) ? (time_t)Time.Day - 1 : 0) * SECSPERDAY) +
-		(time_t)((time_t)Time.Hour * SECSPERHOUR) +
-		(time_t)((time_t)Time.Minute * 60) +
-		(time_t)Time.Second;
+		(int64_t)((Time.TimeZone != EFI_UNSPECIFIED_TIMEZONE) ? (Time.TimeZone * 60) : 0) +
+		(int64_t)(CumulativeDays[isleap(Time.Year)][Time.Month] * SECSPERDAY) +
+		(int64_t)(((Time.Day > 0) ? (int64_t)Time.Day - 1 : 0) * SECSPERDAY) +
+		(int64_t)((int64_t)Time.Hour * SECSPERHOUR) +
+		(int64_t)((int64_t)Time.Minute * 60) +
+		(int64_t)Time.Second;
 
 	return *timer;
 }
@@ -830,7 +833,7 @@ void *memchr(const void *s, int c, size_t n)
 }
 
 
-void perror ( const char * str )
+void __attribute__((weak)) perror ( const char * str )
 {
 	error(L"%a: errno=%d", str, errno);
 }

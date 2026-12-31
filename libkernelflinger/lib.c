@@ -67,6 +67,7 @@
 #include <efilib.h>
 
 #include "lib.h"
+#include "timer.h"
 #include "vars.h"
 
 
@@ -644,7 +645,11 @@ char *strdup(const char *s)
 		return NULL;
 
 	ret = memcpy_s(new, size, s, size);
-	return (ret == EFI_SUCCESS) ? (new) : (NULL);
+    if (ret == EFI_SUCCESS) {
+        return new;
+    }
+    FreePool(new);
+    return NULL;
 }
 
 char *strcasestr(const char *s, const char *find)
@@ -835,14 +840,22 @@ CHAR16 *get_efi_variable_str(const EFI_GUID *guid, CHAR16 *key)
 
 CHAR16 *get_efi_variable_str8(const EFI_GUID *guid, CHAR16 *key)
 {
-        CHAR8 *data;
+        CHAR8 *data = NULL;
         CHAR16 *value;
         EFI_STATUS ret;
-        UINTN size;
+        UINTN size = 0;
+        BOOLEAN dataFreeable = FALSE;
 
         ret = get_efi_variable(guid, key, &size, (VOID **)&data, NULL);
-        if (EFI_ERROR(ret) || !data || !size)
+
+        if (!EFI_ERROR(ret) && data && size) {
+                dataFreeable = TRUE;
+        } else {
+                if (data) {
+                        FreePool(data);
+                }
                 return NULL;
+        }
 
         if (data[size - 1] != '\0') {
                 FreePool(data);
@@ -1298,6 +1311,17 @@ VOID pause(UINTN seconds)
         uefi_call_wrapper(BS->Stall, 1, seconds * 1000000);
 }
 
+VOID pause_us(UINTN microseconds)
+{
+        UINT64 total_tick;
+        if (microseconds > 10 * 1000000)
+                microseconds = 10 * 1000000;
+
+        total_tick = rdtsc() + (UINT64)get_cpu_freq() * microseconds;
+        while (rdtsc() < total_tick) {
+                asm volatile ("pause");
+        }
+}
 
 VOID halt_system(VOID)
 {
@@ -1397,6 +1421,35 @@ void *memcpy(void *dest, const void *source, size_t count)
         return dest;
 }
 
+#ifdef CRASHMODE_USE_ADB
+EFI_STATUS memdump(void *dest, size_t dest_size, const void *source, size_t count)
+{
+        if (count == 0) {
+                debug(L"<memcpy_s count NULL");
+                return EFI_SUCCESS;
+        }
+
+        if (dest == NULL) {
+                error(L"<memcpy_s dest NULL");
+                return EFI_INVALID_PARAMETER;
+        }
+
+        if (dest_size < count) {
+                SetMem(dest, (UINTN)dest_size, 0);
+                error(L"<memcpy_s BAD_BUFFER_SIZE 0x%x %d %d", source, dest_size, count);
+                return EFI_BAD_BUFFER_SIZE;
+        }
+
+        if (source == NULL) {
+                debug(L"<memcpy_s source NULL");
+                return EFI_INVALID_PARAMETER;
+        }
+
+        CopyMem(dest, source, (UINTN)count);
+        return EFI_SUCCESS;
+}
+#endif
+
 EFI_STATUS memcpy_s(void *dest, size_t dest_size, const void *source, size_t count)
 {
         if (count == 0) {
@@ -1410,7 +1463,7 @@ EFI_STATUS memcpy_s(void *dest, size_t dest_size, const void *source, size_t cou
         }
 
         if (source == NULL || dest_size < count) {
-                CopyMem(dest, 0, (UINTN)dest_size);
+                SetMem(dest, (UINTN)dest_size, 0);
                 error(L"<memcpy_s BAD_BUFFER_SIZE 0x%x %d %d", source, dest_size, count);
                 return EFI_BAD_BUFFER_SIZE;
         }
@@ -1604,7 +1657,7 @@ VOID __stack_chk_fail()
     __attribute__((weak));
 VOID __stack_chk_fail()
 {
-        panic(L"stack-protector: kernelflinger stack is corrupted");
+        panic(L"stack-protector: kernelflinger stack is corrupted, but booting status may still continue.");
 }
 
 INTN StrcaseCmp(CHAR16 *s1, CHAR16 *s2)
@@ -1673,6 +1726,18 @@ EFI_STATUS string_to_argv(char *str, INTN *argc, CHAR8 *argv[], UINTN max_argc,
         return EFI_SUCCESS;
 }
 
+UINT8 inb(int port)
+{
+        UINT8 val;
+        __asm__ __volatile__("inb %w1, %b0" : "=a"(val) : "Nd"(port));
+        return val;
+}
+
+void outb(UINT8 val, int port)
+{
+	__asm__ __volatile__("outb %b0, %w1" : : "a"(val), "Nd"(port));
+}
+
 int is_running_on_kvm(void)
 {
     UINT32 reg[4];
@@ -1680,6 +1745,28 @@ int is_running_on_kvm(void)
     cpuid(0x40000000, reg);
     debug(L"cpuid: 0x%X 0x%X 0x%X 0x%X\n", reg[0], reg[1], reg[2], reg[3]);
     if (reg[0] == 0x40000001 && reg[1] == 0x4b4d564b && reg[2] == 0x564b4d56 && reg[3] == 0x4d)
+        return 1;
+
+    return 0;
+}
+
+int is_running_on_qnx(void)
+{
+    UINT32 reg[4];
+
+    cpuid(0x40000000, reg);
+    if (reg[0] == 0x40000002 && reg[1] == 0x51584e51 && reg[2] == 0x53424d56 && reg[3] == 0x4751)
+        return 1;
+
+    return 0;
+}
+
+int is_running_on_acrn(void)
+{
+    UINT32 reg[4];
+
+    cpuid(0x40000000, reg);
+    if (reg[1] == 0x4e524341 && reg[2] == 0x4e524341 && reg[3] == 0x4e524341)
         return 1;
 
     return 0;

@@ -78,7 +78,7 @@ static EFI_STATUS identify_storage(EFI_DEVICE_PATH *device_path,
 				   struct storage **storage,
 				   enum storage_type *type)
 {
-	enum storage_type st;
+	enum storage_type st = STORAGE_EMMC;
 	static struct storage *supported_storage[STORAGE_ALL] = {
 		&STORAGE(STORAGE_EMMC)
 		, &STORAGE(STORAGE_UFS)
@@ -92,7 +92,10 @@ static EFI_STATUS identify_storage(EFI_DEVICE_PATH *device_path,
 		, &STORAGE(STORAGE_GENERAL_BLOCK)
 	};
 
-	for (st = STORAGE_EMMC; st < STORAGE_ALL; st++) {
+#ifdef USE_SBL
+	st = STORAGE_NVME;
+#endif
+	for (; st < STORAGE_ALL; st++) {
 		if ((filter == st || filter == STORAGE_ALL) &&
 		    supported_storage[st] && supported_storage[st]->probe(device_path)) {
 			debug(L"%s storage identified", supported_storage[st]->name);
@@ -309,6 +312,12 @@ static EFI_STATUS media_erase_blocks(EFI_HANDLE handle, EFI_BLOCK_IO *bio, EFI_L
 
 EFI_STATUS storage_check_logical_unit(EFI_DEVICE_PATH *p, logical_unit_t log_unit)
 {
+	if (installer_guard_active()) {
+		if (!installer_guard_is_bound_path(p))
+			return EFI_UNSUPPORTED;
+		return log_unit == LOGICAL_UNIT_USER ? EFI_SUCCESS : EFI_UNSUPPORTED;
+	}
+
 	if (!valid_storage())
 		return EFI_UNSUPPORTED;
 	if (!is_boot_device(p))
@@ -321,7 +330,11 @@ EFI_STATUS storage_erase_blocks(EFI_HANDLE handle, EFI_BLOCK_IO *bio, EFI_LBA st
 {
 	EFI_STATUS ret;
 
-	if (!valid_storage())
+	ret = installer_guard_check_lba(handle, bio, start, end);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	if (!installer_guard_active() && !valid_storage())
 		return EFI_UNSUPPORTED;
 
 	/* check if underlying BIOS supports ERASE_BLOCK_PROTOCOL
@@ -332,6 +345,12 @@ EFI_STATUS storage_erase_blocks(EFI_HANDLE handle, EFI_BLOCK_IO *bio, EFI_LBA st
 		return ret;
 
 	debug(L"ERASE_BLOCK_PROTOCOL not supported");
+
+	/* An installer session must never fall back to a storage
+	   implementation that could re-select another disk. */
+	if (installer_guard_active())
+		return fill_zero(bio, start, end);
+
 	return cur_storage->erase_blocks(handle, bio, start, end);
 }
 
@@ -347,6 +366,13 @@ EFI_STATUS fill_with(EFI_BLOCK_IO *bio, EFI_LBA start, EFI_LBA end,
 	if (end <= start)
 		return EFI_INVALID_PARAMETER;
 
+	if (bio->Media->BlockSize == 0)
+		return EFI_INVALID_PARAMETER;
+
+	ret = installer_guard_check_lba(NULL, bio, start, end);
+	if (EFI_ERROR(ret))
+		return ret;
+
 	total = end - start +1;
 	info_n(L"Erasing ");
 	print_sec = boottime_in_msec() / 1000;
@@ -357,7 +383,8 @@ EFI_STATUS fill_with(EFI_BLOCK_IO *bio, EFI_LBA start, EFI_LBA end,
 		else
 			size = pattern_blocks;
 
-		ret = uefi_call_wrapper(bio->WriteBlocks, 5, bio, bio->Media->MediaId, lba,
+		ret = uefi_call_wrapper(bio->WriteBlocks, 5, bio, bio->Media->MediaId,
+				vm_offset / bio->Media->BlockSize + lba,
 				bio->Media->BlockSize * size, pattern);
 		if (EFI_ERROR(ret)) {
 			efi_perror(ret, L"Failed to erase block %ld", lba);
@@ -524,7 +551,7 @@ EFI_STATUS get_logical_block_size(UINTN *logical_blk_size)
 EFI_STATUS storage_get_erase_block_size(UINTN *erase_blk_size)
 {
 	EFI_STATUS ret;
-	EFI_HANDLE *handles;
+	EFI_HANDLE *handles = NULL;
 	UINTN nb_handle = 0;
 	UINTN i;
 	EFI_DEVICE_PATH *device_path = NULL;
@@ -546,10 +573,14 @@ EFI_STATUS storage_get_erase_block_size(UINTN *erase_blk_size)
 		if (i == nb_handle)
 			goto notfound;
 
-		return cur_storage->get_erase_block_size(handles[i], erase_blk_size);
+		ret = cur_storage->get_erase_block_size(handles[i], erase_blk_size);
+		FreePool(handles);
+		return ret;
 	}
 
 notfound:
+	if (handles)
+		FreePool(handles);
 	ret = gpt_get_root_disk(&gparti, LOGICAL_UNIT_USER);
 	if (EFI_ERROR(ret)) {
 		efi_perror(ret, L"Failed to get disk information");
@@ -627,3 +658,284 @@ EFI_DEVICE_PATH *get_exclude_device(void)
 	return exclude_device;
 }
 
+
+/*
+ * Installer helper: reuse the NVMe probe registered for STORAGE_NVME
+ * without duplicating any device path parsing.
+ */
+BOOLEAN installer_is_nvme(EFI_DEVICE_PATH *path)
+{
+	return path && STORAGE(STORAGE_NVME).probe(path);
+}
+
+/*
+ * Installer session write guard.
+ *
+ * Disabled by default: every check below returns EFI_SUCCESS so that the
+ * regular boot path is not affected.  An installer session binds exactly one
+ * disk and then restricts every write to pre-validated byte ranges.
+ */
+#define INSTALLER_GUARD_MAX_RANGES	64
+#define INSTALLER_GUARD_MAX_LABELS	64
+#define INSTALLER_GUARD_LABEL_SIZE	40
+#define INSTALLER_GUARD_MAX_U64	(~(UINT64)0)
+
+struct installer_guard_range {
+	UINT64 start;
+	UINT64 end;	/* exclusive */
+};
+
+static struct {
+	BOOLEAN enabled;
+	enum installer_guard_phase phase;
+	EFI_HANDLE handle;
+	EFI_BLOCK_IO *bio;
+	EFI_DEVICE_PATH *path;
+	UINT32 media_id;
+	UINT32 block_size;
+	EFI_LBA last_block;
+	UINTN range_nb;
+	struct installer_guard_range ranges[INSTALLER_GUARD_MAX_RANGES];
+	UINTN label_nb;
+	CHAR16 labels[INSTALLER_GUARD_MAX_LABELS][INSTALLER_GUARD_LABEL_SIZE];
+} guard;
+
+void installer_guard_reset(void)
+{
+	if (guard.path)
+		FreePool(guard.path);
+	memset_s(&guard, sizeof(guard), 0, sizeof(guard));
+	guard.phase = INSTALLER_GUARD_OFF;
+}
+
+EFI_STATUS installer_guard_bind(EFI_HANDLE handle, EFI_BLOCK_IO *bio)
+{
+	EFI_DEVICE_PATH *path;
+
+	if (!handle || !bio || !bio->Media)
+		return EFI_INVALID_PARAMETER;
+
+	if (bio->Media->LogicalPartition || bio->Media->ReadOnly ||
+	    !bio->Media->BlockSize)
+		return EFI_INVALID_PARAMETER;
+
+	/* A session must never be re-targeted to another disk. */
+	if (guard.enabled && guard.handle != handle)
+		return EFI_ACCESS_DENIED;
+
+	path = DevicePathFromHandle(handle);
+	if (!path)
+		return EFI_NOT_FOUND;
+
+	installer_guard_reset();
+
+	guard.path = DuplicateDevicePath(path);
+	if (!guard.path)
+		return EFI_OUT_OF_RESOURCES;
+
+	guard.enabled = TRUE;
+	guard.phase = INSTALLER_GUARD_DENY_ALL;
+	guard.handle = handle;
+	guard.bio = bio;
+	guard.media_id = bio->Media->MediaId;
+	guard.block_size = bio->Media->BlockSize;
+	guard.last_block = bio->Media->LastBlock;
+
+	return EFI_SUCCESS;
+}
+
+void installer_guard_set_phase(enum installer_guard_phase phase)
+{
+	if (!guard.enabled)
+		return;
+
+	guard.phase = phase;
+}
+
+enum installer_guard_phase installer_guard_get_phase(void)
+{
+	return guard.enabled ? guard.phase : INSTALLER_GUARD_OFF;
+}
+
+BOOLEAN installer_guard_active(void)
+{
+	return guard.enabled;
+}
+
+BOOLEAN installer_guard_is_bound(EFI_HANDLE handle)
+{
+	return guard.enabled && guard.handle == handle;
+}
+
+BOOLEAN installer_guard_is_bound_path(EFI_DEVICE_PATH *path)
+{
+	if (!guard.enabled || !guard.path || !path)
+		return FALSE;
+
+	return is_same_device(path, guard.path);
+}
+
+EFI_STATUS installer_guard_allow_range(UINT64 start, UINT64 end)
+{
+	if (!guard.enabled)
+		return EFI_INVALID_PARAMETER;
+
+	if (end <= start)
+		return EFI_INVALID_PARAMETER;
+
+	if (guard.range_nb >= INSTALLER_GUARD_MAX_RANGES)
+		return EFI_OUT_OF_RESOURCES;
+
+	guard.ranges[guard.range_nb].start = start;
+	guard.ranges[guard.range_nb].end = end;
+	guard.range_nb++;
+
+	return EFI_SUCCESS;
+}
+
+void installer_guard_clear_ranges(void)
+{
+	guard.range_nb = 0;
+}
+
+EFI_STATUS installer_guard_allow_label(const CHAR16 *label)
+{
+	UINTN i, len;
+
+	if (!guard.enabled || !label)
+		return EFI_INVALID_PARAMETER;
+
+	len = StrLen(label);
+	if (len + 1 > INSTALLER_GUARD_LABEL_SIZE)
+		return EFI_INVALID_PARAMETER;
+
+	for (i = 0; i < guard.label_nb; i++)
+		if (!StrCmp(guard.labels[i], label))
+			return EFI_SUCCESS;
+
+	if (guard.label_nb >= INSTALLER_GUARD_MAX_LABELS)
+		return EFI_OUT_OF_RESOURCES;
+
+	CopyMem(guard.labels[guard.label_nb], label, (len + 1) * sizeof(CHAR16));
+	guard.label_nb++;
+
+	return EFI_SUCCESS;
+}
+
+BOOLEAN installer_guard_label_allowed(const CHAR16 *label)
+{
+	UINTN i;
+
+	if (!guard.enabled || !label)
+		return FALSE;
+
+	for (i = 0; i < guard.label_nb; i++)
+		if (!StrCmp(guard.labels[i], label))
+			return TRUE;
+
+	return FALSE;
+}
+
+BOOLEAN installer_guard_label_allowed_a(const CHAR8 *label)
+{
+	CHAR16 buf[INSTALLER_GUARD_LABEL_SIZE];
+	UINTN i;
+
+	if (!guard.enabled || !label)
+		return FALSE;
+
+	for (i = 0; i < INSTALLER_GUARD_LABEL_SIZE - 1 && label[i]; i++)
+		buf[i] = (CHAR16)label[i];
+	buf[i] = L'\0';
+
+	return installer_guard_label_allowed(buf);
+}
+
+static EFI_STATUS guard_check_identity(EFI_HANDLE handle, EFI_BLOCK_IO *bio)
+{
+	EFI_BLOCK_IO *current = NULL;
+
+	if (handle && handle != guard.handle)
+		return EFI_ACCESS_DENIED;
+
+	if (bio && bio != guard.bio) {
+		/* The firmware may hand out a new Block I/O interface after
+		   the partition table has been refreshed: only accept the
+		   interface that belongs to the bound handle. */
+		if (uefi_call_wrapper(BS->HandleProtocol, 3, guard.handle,
+				      &BlockIoProtocol, (VOID **)&current) ||
+		    current != bio)
+			return EFI_ACCESS_DENIED;
+
+		guard.bio = bio;
+		guard.media_id = bio->Media->MediaId;
+		guard.block_size = bio->Media->BlockSize;
+		guard.last_block = bio->Media->LastBlock;
+	}
+
+	if (bio) {
+		if (!bio->Media || bio->Media->MediaId != guard.media_id)
+			return EFI_MEDIA_CHANGED;
+	}
+
+	return EFI_SUCCESS;
+}
+
+EFI_STATUS installer_guard_check_io(EFI_HANDLE handle, EFI_BLOCK_IO *bio,
+				    UINT64 offset, UINT64 len)
+{
+	EFI_STATUS ret;
+	UINTN i;
+	UINT64 end;
+
+	if (!guard.enabled)
+		return EFI_SUCCESS;
+
+	if (guard.phase == INSTALLER_GUARD_DENY_ALL ||
+	    guard.phase == INSTALLER_GUARD_OFF)
+		return EFI_ACCESS_DENIED;
+
+	ret = guard_check_identity(handle, bio);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	if (!len || offset > INSTALLER_GUARD_MAX_U64 - len)
+		return EFI_INVALID_PARAMETER;
+
+	end = offset + len;
+
+	for (i = 0; i < guard.range_nb; i++)
+		if (offset >= guard.ranges[i].start && end <= guard.ranges[i].end)
+			return EFI_SUCCESS;
+
+	error(L"Installer guard: write [%lld, %lld) is outside of the allowed ranges",
+	      (long long)offset, (long long)end);
+
+	return EFI_ACCESS_DENIED;
+}
+
+EFI_STATUS installer_guard_check_lba(EFI_HANDLE handle, EFI_BLOCK_IO *bio,
+				     EFI_LBA start, EFI_LBA end_inclusive)
+{
+	UINT64 bs, blocks, offset;
+
+	if (!guard.enabled)
+		return EFI_SUCCESS;
+
+	if (!bio || !bio->Media || !bio->Media->BlockSize)
+		return EFI_INVALID_PARAMETER;
+
+	if (end_inclusive < start)
+		return EFI_INVALID_PARAMETER;
+
+	bs = bio->Media->BlockSize;
+	blocks = end_inclusive - start + 1;
+
+	if (start > INSTALLER_GUARD_MAX_U64 / bs ||
+	    blocks > INSTALLER_GUARD_MAX_U64 / bs)
+		return EFI_INVALID_PARAMETER;
+
+	offset = start * bs + vm_offset;
+
+	return installer_guard_check_io(handle, bio, offset, blocks * bs);
+}

@@ -135,7 +135,7 @@ UsbdInit (
   )
 {
   EFI_STATUS               Status = EFI_DEVICE_ERROR;
-  USB_DEV_CONFIG_PARAMS    ConfigParams;
+  USB_DEV_CONFIG_PARAMS    ConfigParams = {0};
 
   XhciSwitchSwid(TRUE);
 
@@ -280,7 +280,7 @@ UsbdEpTxData (
   )
 {
   EFI_STATUS        Status = EFI_DEVICE_ERROR;
-  USB_XFER_REQUEST  TxReq;
+  USB_XFER_REQUEST  TxReq = {0};
 
   //
   //set endpoint data
@@ -328,7 +328,7 @@ UsbdEpRxData (
   )
 {
   EFI_STATUS        Status = EFI_DEVICE_ERROR;
-  USB_XFER_REQUEST  RxReq;
+  USB_XFER_REQUEST  RxReq = {0};
   UINT32            ReqPacket;
 
   DEBUG ((DEBUG_INFO,  "RX REQUEST in: IoReq->IoInfo.Length: 0x%x\n", IoReq->IoInfo.Length));
@@ -1268,11 +1268,15 @@ EFI_STATUS
 EFIAPI
 UsbDeviceRun (
   IN EFI_USB_DEVICE_MODE_PROTOCOL               *This,
-  IN UINT32                                     TimeoutMs
+  IN UINT32                                     TimeoutMs,
+  IN UINT32                                     *state
   )
 {
   EFI_STATUS              Status = EFI_DEVICE_ERROR;
   USB_XDCI_DEV_CONTEXT    *XdciDevContext;
+
+  if (state)
+    *state = 1;
 
   XdciDevContext = USBUSBD_CONTEXT_FROM_PROTOCOL (This);
 

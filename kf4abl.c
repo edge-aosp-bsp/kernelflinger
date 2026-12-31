@@ -94,7 +94,7 @@ static EFI_STATUS enter_crashmode(enum boot_target *target)
 
 	debug(L"adb implementation is initialized");
 	for (;;) {
-		ret = adb_run();
+		ret = adb_run(NULL);
 		if (EFI_ERROR(ret))
 			break;
 
@@ -834,7 +834,7 @@ EFI_STATUS avb_boot_android(enum boot_target boot_target, CHAR8 *abl_cmd_line)
 	}
 #endif
 
-	ret = android_query_image_from_avb_result(slot_data, "boot", &bootimage);
+	ret = android_query_image_from_avb_result(slot_data, "boot", &bootimage, NULL);
 	if (EFI_ERROR(ret)) {
 		avb_error("Cannot find android image partition!\n");
 		goto fail;

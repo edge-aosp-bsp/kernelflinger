@@ -51,9 +51,10 @@
 #include "security.h"
 #include "security_interface.h"
 #include "security_efi.h"
-#ifdef USE_TPM
+#include "storage.h"
+#include "installer_plan.h"
+#include "installer_menu.h"
 #include "tpm2_security.h"
-#endif
 
 static BOOLEAN last_cmd_succeeded;
 static fastboot_handle fastboot_flash_cmd;
@@ -66,6 +67,23 @@ static UINTN fastboot_cmd_buf_len;
 static char command_buffer[256]; /* Large enough to fit long filename
 				    on flash command.  */
 static struct download_buffer *dl;
+
+/* Installer session state.  Everything here is reset before every round. */
+static struct installer_plan *session_plan;
+static BOOLEAN session_post_commit_done;
+static BOOLEAN session_failed;
+static CHAR8 session_failed_cmd[160];
+static BOOLEAN transport_initialized;
+
+BOOLEAN tee_tpm = false;
+
+#ifdef USE_TPM
+BOOLEAN andr_tpm = true;
+#else
+BOOLEAN andr_tpm = false;
+#endif
+
+BOOLEAN user_build = false;
 
 #define inst_perror(ret, x, ...) do { \
 	fastboot_fail(x ": %r", ##__VA_ARGS__, ret); \
@@ -221,7 +239,7 @@ static EFI_STATUS installer_flash_big_chunk_multiple(EFI_FILE **file, UINTN *rea
 
 	for (ckh_blks = ckh->chunk_sz; ckh_blks; ckh_blks -= ckh->chunk_sz) {
 		ckh->chunk_sz = min(MAX_BLKS, ckh_blks);
-		data_size = ckh->chunk_sz * fb->sph.blk_sz;
+		data_size = (UINTN)ckh->chunk_sz * (UINTN)fb->sph.blk_sz;
 		ckh->total_sz = sizeof(*ckh) + data_size;
 		fb->sph.total_blks = fb->skip_ckh.chunk_sz + ckh->chunk_sz;
 		installer_flash_buffer(fb, ckh->total_sz + HEADER_SIZE, argc, argv);
@@ -286,7 +304,7 @@ static EFI_STATUS installer_flash_big_chunk(EFI_FILE *file, UINTN *remaining_dat
 
 	for (ckh_blks = ckh->chunk_sz; ckh_blks; ckh_blks -= ckh->chunk_sz) {
 		ckh->chunk_sz = min(MAX_BLKS, ckh_blks);
-		data_size = ckh->chunk_sz * fb->sph.blk_sz;
+		data_size = (UINTN)ckh->chunk_sz * (UINTN)fb->sph.blk_sz;
 		ckh->total_sz = sizeof(*ckh) + data_size;
 		fb->sph.total_blks = fb->skip_ckh.chunk_sz + ckh->chunk_sz;
 
@@ -577,6 +595,73 @@ exit:
 	uefi_call_wrapper(file->Close, 1, file);
 }
 
+/*
+ * A coexistence install never recreates the partition table: the new
+ * entries are appended inside the region the user selected.
+ */
+static void installer_append_gpt(CHAR8 *filename)
+{
+	EFI_STATUS ret;
+	CHAR16 *name16;
+	VOID *data = NULL;
+	UINTN size = 0;
+	struct gpt_bin_header *hdr;
+	struct gpt_bin_part *parts;
+
+	if (!session_plan) {
+		fastboot_fail("No installer session");
+		return;
+	}
+
+	name16 = stra_to_str(filename);
+	if (!name16) {
+		fastboot_fail("Failed to convert CHAR8 filename to CHAR16");
+		return;
+	}
+
+	ret = uefi_read_file(file_io_interface, name16, &data, &size);
+	FreePool(name16);
+	if (EFI_ERROR(ret)) {
+		inst_perror(ret, "Failed to read %a", filename);
+		return;
+	}
+
+	if (size < sizeof(*hdr)) {
+		fastboot_fail("Invalid %a", filename);
+		FreePool(data);
+		return;
+	}
+
+	hdr = data;
+
+	if (hdr->magic != GPT_BIN_MAGIC || !hdr->npart ||
+	    hdr->npart != session_plan->template_nb ||
+	    size != sizeof(*hdr) + (UINTN)hdr->npart * sizeof(struct gpt_bin_part)) {
+		fastboot_fail("Invalid %a", filename);
+		FreePool(data);
+		return;
+	}
+
+	parts = (struct gpt_bin_part *)((CHAR8 *)data + sizeof(*hdr));
+	if (CompareMem(parts, session_plan->template_parts, size - sizeof(*hdr))) {
+		fastboot_fail("Partition template changed after confirmation");
+		FreePool(data);
+		return;
+	}
+
+	ret = gpt_installer_append(parts, hdr->npart,
+				   session_plan->new_region_start_lba,
+				   session_plan->new_region_end_lba);
+	FreePool(data);
+
+	if (EFI_ERROR(ret)) {
+		inst_perror(ret, "Failed to append the partition table");
+		return;
+	}
+
+	fastboot_okay("");
+}
+
 static void installer_flash_cmd(INTN argc, CHAR8 **argv)
 {
 	EFI_STATUS ret;
@@ -591,10 +676,16 @@ static void installer_flash_cmd(INTN argc, CHAR8 **argv)
 		return;
 	}
 
+	if (session_plan && session_plan->mode == INSTALLER_MODE_REGION &&
+	    !strcmp((CHAR8 *)argv[1], (CHAR8 *)"gpt")) {
+		installer_append_gpt(argv[2]);
+		return;
+	}
+
 	for (int i = 0; i <  num; i++)
 		numname[i] = NULL;
 
-	if (argc > 4) {
+	if (argc > 3) {
 		argc = 2;
 		for (int i = 0; i <  num; i++) {
 			numname[i] = stra_to_str(argv[i+2]);
@@ -608,7 +699,8 @@ static void installer_flash_cmd(INTN argc, CHAR8 **argv)
 				goto exit;
 			}
 		}
-		if (get_current_state() == LOCKED) {
+		if (get_current_state() == LOCKED &&
+		    !installer_guard_label_allowed_a(argv[1])) {
 			error(L"Installer: Flash %a is prohibited in %a state.", argv[1],
 					get_current_state_string());
 			fastboot_fail("Installer: Prohibited command in %a state.",
@@ -643,7 +735,8 @@ static void installer_flash_cmd(INTN argc, CHAR8 **argv)
 			fastboot_fail("Failed to convert CHAR8 filename to CHAR16");
 			return;
 		}
-		if (get_current_state() == LOCKED) {
+		if (get_current_state() == LOCKED &&
+		    !installer_guard_label_allowed_a(argv[1])) {
 			error(L"Installer: Flash %a is prohibited in %a state.", argv[1],
 				get_current_state_string());
 			fastboot_fail("Installer: Prohibited command in %a state.",
@@ -746,12 +839,12 @@ static void installer_format(INTN argc, CHAR8 **argv)
 	UINTN size;
 	CHAR16 *filename;
 
-	if (argc != 2) {
-		fastboot_fail("Format command requires exactly 2 arguments");
+	if (argc != 2 && argc != 3) {
+		fastboot_fail("Format command requires 2 or 3 arguments");
 		return;
 	}
 
-	filename = get_format_image_filename(argv[1]);
+	filename = get_format_image_filename(argv[argc - 1]);
 	if (!filename)
 		return;
 
@@ -764,10 +857,11 @@ static void installer_format(INTN argc, CHAR8 **argv)
 		goto free_filename;
 	}
 
-	argv[1] = get_target(argv[1]);
+	argv[1] = get_target(argv[argc - 1]);
 	if (!argv[1])
 		goto free_data;
 
+	argc = 2;
 	do_erase(argc, argv);
 	if (!last_cmd_succeeded)
 		goto free_data;
@@ -806,7 +900,7 @@ static void installer_boot(INTN argc, CHAR8 **argv)
 		return;
 	}
 
-	ret = android_image_start_buffer(g_parent_image, bootimage, NULL,
+	ret = android_image_start_buffer(g_parent_image, bootimage, NULL, NULL,
 					NORMAL_BOOT, BOOT_STATE_ORANGE, NULL,
 					NULL, NULL);
 	if (EFI_ERROR(ret))
@@ -1078,17 +1172,679 @@ static EFI_STATUS installer_replace_functions(void)
 	return EFI_SUCCESS;
 }
 
+
+/*
+ * ---------------------------------------------------------------------------
+ * Installer session
+ * ---------------------------------------------------------------------------
+ */
+
+static void session_reset(void)
+{
+	free_commands();
+
+	session_plan = NULL;
+	session_post_commit_done = FALSE;
+	session_failed = FALSE;
+	session_failed_cmd[0] = '\0';
+	transport_initialized = FALSE;
+	last_cmd_succeeded = FALSE;
+	need_tx_cb = FALSE;
+
+	gpt_installer_unbind();
+	installer_guard_reset();
+}
+
+static void wait_any_key(void)
+{
+	struct installer_key key;
+
+	while (installer_menu_wait_key(&key) == EFI_SUCCESS && !key.valid)
+		;
+}
+
+static void show_error(const CHAR8 *title, const CHAR8 *detail,
+		       const CHAR8 *hint)
+{
+	installer_menu_begin_screen();
+	installer_menu_show_error(title, detail, hint);
+	wait_any_key();
+}
+
+static BOOLEAN cmd_is_gpt_commit(const char *cmd)
+{
+	while (*cmd && isspace(*cmd))
+		cmd++;
+
+	return !strncmp(cmd, "flash gpt", 9);
+}
+
+/*
+ * Once the partition table has been committed, only the partitions created
+ * by this session may be written and the A/B metadata may be initialized.
+ */
+static void installer_after_command(const char *cmd)
+{
+	EFI_STATUS ret;
+
+	if (!session_plan || session_post_commit_done)
+		return;
+
+	if (!cmd_is_gpt_commit(cmd))
+		return;
+
+	session_post_commit_done = TRUE;
+
+	ret = installer_plan_guard_allow_partitions(session_plan);
+	if (EFI_ERROR(ret)) {
+		session_failed = TRUE;
+		efi_snprintf(session_failed_cmd, sizeof(session_failed_cmd),
+			     (CHAR8 *)"Failed to open the new partitions (status %r)",
+			     ret);
+		return;
+	}
+
+	ret = slot_init();
+	if (EFI_ERROR(ret)) {
+		session_failed = TRUE;
+		efi_snprintf(session_failed_cmd, sizeof(session_failed_cmd),
+			     (CHAR8 *)"Slot initialization failed (status %r)", ret);
+	}
+}
+
+/*
+ * Review every command of installer.cmd before it is queued: a command that
+ * is not authorized by the plan never reaches the fastboot layer.
+ */
+static EFI_STATUS queue_command(char *command, VOID *context _unused)
+{
+	EFI_STATUS ret;
+	CHAR8 *argv[16];
+	INTN argc = 0;
+	char *copy, *cmd = command;
+	enum installer_cmd_verdict verdict;
+	CHAR8 err[160];
+	BOOLEAN is_continue = FALSE;
+
+	if (!session_plan)
+		return EFI_ACCESS_DENIED;
+
+	if (*cmd == '[') {
+		char *end = strchr((CHAR8 *)cmd, ']');
+
+		if (!end)
+			return EFI_INVALID_PARAMETER;
+
+		cmd = end + 1;
+		while (*cmd && isspace(*cmd))
+			cmd++;
+	}
+
+	copy = strdup(cmd);
+	if (!copy)
+		return EFI_OUT_OF_RESOURCES;
+
+	ret = string_to_argv(copy, &argc, argv, ARRAY_SIZE(argv), " \t", " \t");
+	if (EFI_ERROR(ret)) {
+		FreePool(copy);
+		return ret;
+	}
+
+	if (argc >= 1 && !strcmp((CHAR8 *)argv[0], (CHAR8 *)"continue"))
+		is_continue = TRUE;
+
+	err[0] = '\0';
+	verdict = installer_plan_check_command(session_plan, argc, argv,
+					       file_io_interface, err, sizeof(err));
+	FreePool(copy);
+
+	if (verdict == INSTALLER_CMD_REJECT) {
+		session_failed = TRUE;
+		efi_snprintf(session_failed_cmd, sizeof(session_failed_cmd),
+			     (CHAR8 *)"%a", err);
+		return EFI_ACCESS_DENIED;
+	}
+
+	/* 'continue' must never boot on its own. */
+	if (verdict == INSTALLER_CMD_SKIP || is_continue)
+		return EFI_SUCCESS;
+
+	return store_command(command, NULL);
+}
+
+static EFI_STATUS run_install(struct installer_plan *plan, CHAR16 *batch_file)
+{
+	EFI_STATUS ret;
+	VOID *data = NULL;
+	UINTN size = 0;
+	void *bootimage, *efiimage;
+	UINTN imagesize;
+	enum boot_target target;
+
+	session_plan = plan;
+	session_post_commit_done = FALSE;
+	session_failed = FALSE;
+	session_failed_cmd[0] = '\0';
+
+	/* From this point on the disk may be modified. */
+	plan->write_started = TRUE;
+	plan->phase = INSTALLER_PHASE_WRITING;
+	new_install_device = TRUE;
+
+	ret = gpt_installer_bind(plan->disk.handle);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	ret = installer_plan_guard_begin(plan);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	ret = installer_plan_guard_allow_gpt_meta(plan);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	ret = uefi_read_file(file_io_interface, batch_file, &data, &size);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	free_commands();
+
+	ret = parse_text_buffer(data, size, queue_command, NULL);
+	FreePool(data);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	if (!command_nb)
+		return EFI_NOT_FOUND;
+
+	ret = fastboot_start(&bootimage, &efiimage, &imagesize, &target);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	if (session_failed || !last_cmd_succeeded)
+		return EFI_DEVICE_ERROR;
+
+	return EFI_SUCCESS;
+}
+
+static void clear_confirmations(struct installer_plan *plan)
+{
+	plan->erase_confirm_1 = FALSE;
+	plan->erase_confirm_2 = FALSE;
+	plan->region_confirmed = FALSE;
+}
+
+/* Both menu paths need a validated template before computing any LBAs.
+ * The menu uses zero for the entire disk and one-based region numbers. */
+static EFI_STATUS prepare_layout(struct installer_plan *plan, UINTN choice)
+{
+	EFI_STATUS ret;
+	CHAR8 detail[160];
+
+	plan->mode = INSTALLER_MODE_NONE;
+	plan->new_part_nb = 0;
+	plan->template_nb = 0;
+	plan->template_fixed_mib = 0;
+	ret = installer_load_template(file_io_interface, plan->template_parts,
+				      &plan->template_nb, &plan->template_fixed_mib);
+	if (EFI_ERROR(ret)) {
+		efi_snprintf(detail, sizeof(detail),
+			     (CHAR8 *)"Cannot load or validate %s (status %r)",
+			     INSTALLER_TEMPLATE_FILE, ret);
+		show_error("Partition template", detail, NULL);
+		return ret;
+	}
+
+	ret = choice ? installer_plan_build_region(plan, choice - 1) :
+		       installer_plan_build_whole_disk(plan);
+	if (EFI_ERROR(ret)) {
+		efi_snprintf(detail, sizeof(detail),
+			     (CHAR8 *)"Layout failed: %ld entries, %ld MiB fixed (status %r)",
+			     (INT64)plan->template_nb, (INT64)plan->template_fixed_mib, ret);
+		show_error("Partition layout", detail, NULL);
+	}
+	return ret;
+}
+
+static EFI_STATUS select_disk(struct installer_plan *plan, UINTN index)
+{
+	EFI_STATUS ret;
+	struct installer_disk *disk = installer_disk_get(index);
+
+	if (!disk)
+		return EFI_INVALID_PARAMETER;
+
+	ret = installer_disk_load_gpt(disk);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	ret = installer_plan_attach_disk(plan, disk);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	if (!plan->disk.gpt_loaded) {
+		plan->region_nb = 0;
+		return EFI_SUCCESS;
+	}
+
+	return installer_scan_regions(&plan->disk, plan->regions,
+				      &plan->region_nb);
+}
+
+static EFI_STATUS read_main_option(CHAR16 *buf, UINTN size, BOOLEAN *escape,
+				   BOOLEAN *page_up, BOOLEAN *page_down)
+{
+	UINTN len = 0;
+	struct installer_key key;
+	EFI_STATUS ret;
+
+	if (!buf || size < 2)
+		return EFI_INVALID_PARAMETER;
+
+	buf[0] = L'\0';
+	*escape = FALSE;
+	*page_up = FALSE;
+	*page_down = FALSE;
+
+	for (;;) {
+		ret = installer_menu_wait_key(&key);
+		if (EFI_ERROR(ret))
+			return ret;
+
+		if (key.escape) {
+			*escape = TRUE;
+			return EFI_SUCCESS;
+		}
+
+		if (key.enter)
+			return EFI_SUCCESS;
+
+		if (key.page_up) {
+			*page_up = TRUE;
+			return EFI_SUCCESS;
+		}
+
+		if (key.page_down) {
+			*page_down = TRUE;
+			return EFI_SUCCESS;
+		}
+
+		if (key.backspace) {
+			if (len) {
+				len--;
+				buf[len] = L'\0';
+				Print(L"\b \b");
+			}
+			continue;
+		}
+
+		if (key.ch >= 0x20 && key.ch < 0x7F && len + 1 < size) {
+			buf[len++] = key.ch;
+			buf[len] = L'\0';
+			Print(L"%c", (UINTN)key.ch);
+		}
+	}
+}
+
+enum installer_state {
+	INSTALLER_STATE_SCAN = 0,
+	INSTALLER_STATE_NO_TARGET,
+	INSTALLER_STATE_DISK_LIST,
+	INSTALLER_STATE_MAIN,
+	INSTALLER_STATE_REGION_CONFIRM,
+	INSTALLER_STATE_ERASE_1,
+	INSTALLER_STATE_ERASE_2,
+	INSTALLER_STATE_PRECHECK,
+	INSTALLER_STATE_INSTALL,
+	INSTALLER_STATE_DONE,
+};
+
+static void run_round(struct installer_plan *plan, EFI_HANDLE source,
+		      CHAR16 *batch_file, BOOLEAN *reboot)
+{
+	enum installer_state state = INSTALLER_STATE_SCAN;
+	struct installer_key key;
+	EFI_STATUS ret;
+	UINTN nb, page = 0, pages = 1, value = 0, i;
+	BOOLEAN escape = FALSE, page_up = FALSE, page_down = FALSE, valid;
+	CHAR16 line[16];
+	CHAR8 detail[256];
+
+	*reboot = FALSE;
+
+	for (;;) {
+		switch (state) {
+		case INSTALLER_STATE_SCAN:
+			clear_confirmations(plan);
+			page = 0;
+			gpt_installer_unbind();
+
+			ret = installer_scan_disks(source);
+			if (EFI_ERROR(ret)) {
+				show_error("Disk enumeration",
+					   "Failed to enumerate the NVMe disks.",
+					   NULL);
+				state = INSTALLER_STATE_NO_TARGET;
+				break;
+			}
+
+			nb = installer_disk_count();
+			if (!nb) {
+				state = INSTALLER_STATE_NO_TARGET;
+				break;
+			}
+
+			if (nb > 1) {
+				state = INSTALLER_STATE_DISK_LIST;
+				break;
+			}
+
+			ret = select_disk(plan, 0);
+			if (EFI_ERROR(ret)) {
+				efi_snprintf(detail, sizeof(detail),
+					     (CHAR8 *)"Failed to read the partition table (status %r)",
+					     ret);
+				show_error("GPT partition layout", detail,
+					   "No changes have been made to the disk.");
+				state = INSTALLER_STATE_NO_TARGET;
+				break;
+			}
+
+			state = INSTALLER_STATE_MAIN;
+			break;
+
+		case INSTALLER_STATE_NO_TARGET:
+			clear_confirmations(plan);
+			installer_menu_begin_screen();
+			installer_menu_show_no_disk(installer_disk_count() > 0);
+
+			ret = installer_menu_wait_key(&key);
+			if (EFI_ERROR(ret))
+				break;
+
+			if (key.escape) {
+				*reboot = TRUE;
+				return;
+			}
+
+			if (key.ch == L'R' || key.ch == L'r') {
+				state = INSTALLER_STATE_SCAN;
+				break;
+			}
+
+			if ((key.ch == L'D' || key.ch == L'd') &&
+			    installer_disk_count())
+				state = INSTALLER_STATE_DISK_LIST;
+			break;
+
+		case INSTALLER_STATE_DISK_LIST:
+			clear_confirmations(plan);
+			installer_menu_begin_screen();
+			installer_menu_show_disks(installer_disks(),
+						  installer_disk_count());
+
+			ret = installer_menu_read_number(&value, &escape);
+			if (EFI_ERROR(ret))
+				break;
+
+			if (escape) {
+				state = INSTALLER_STATE_NO_TARGET;
+				break;
+			}
+
+			if (!value || value > installer_disk_count()) {
+				show_error("Disk selection",
+					   "Invalid disk number.", NULL);
+				break;
+			}
+
+			ret = select_disk(plan, value - 1);
+			if (EFI_ERROR(ret)) {
+				efi_snprintf(detail, sizeof(detail),
+					     (CHAR8 *)"Failed to read the partition table (status %r)",
+					     ret);
+				show_error("GPT partition layout", detail,
+					   "No changes have been made to the disk.");
+				break;
+			}
+
+			page = 0;
+			state = INSTALLER_STATE_MAIN;
+			break;
+
+		case INSTALLER_STATE_MAIN:
+			clear_confirmations(plan);
+			installer_menu_begin_screen();
+			pages = installer_menu_show_main(plan, page);
+
+			ret = read_main_option(line, ARRAY_SIZE(line), &escape,
+					       &page_up, &page_down);
+			if (EFI_ERROR(ret))
+				break;
+
+			if (escape) {
+				*reboot = TRUE;
+				return;
+			}
+
+			if (page_up) {
+				if (page)
+					page--;
+				break;
+			}
+
+			if (page_down) {
+				if (page + 1 < pages)
+					page++;
+				break;
+			}
+
+			if (!StrCmp(line, L"D") || !StrCmp(line, L"d")) {
+				state = INSTALLER_STATE_DISK_LIST;
+				break;
+			}
+
+			if (!StrCmp(line, L"R") || !StrCmp(line, L"r")) {
+				state = INSTALLER_STATE_SCAN;
+				break;
+			}
+
+			if (!StrCmp(line, L"[")) {
+				if (page)
+					page--;
+				break;
+			}
+
+			if (!StrCmp(line, L"]")) {
+				if (page + 1 < pages)
+					page++;
+				break;
+			}
+
+			valid = line[0] != L'\0';
+			value = 0;
+
+			for (i = 0; valid && line[i]; i++) {
+				if (line[i] < L'0' || line[i] > L'9') {
+					valid = FALSE;
+					break;
+				}
+
+				value = value * 10 + (UINTN)(line[i] - L'0');
+			}
+
+			if (!valid) {
+				show_error("Invalid option",
+					   "Unknown option.", NULL);
+				break;
+			}
+
+			if (!value) {
+				if (!installer_plan_disk_big_enough(plan)) {
+					show_error("Disk capacity",
+						   "This disk is smaller than 64 GiB.",
+						   NULL);
+					break;
+				}
+
+				state = INSTALLER_STATE_ERASE_1;
+				break;
+			}
+
+			if (value > plan->region_nb ||
+			    !plan->regions[value - 1].eligible) {
+				show_error("Invalid region",
+					   "This region cannot be used.", NULL);
+				break;
+			}
+
+			ret = prepare_layout(plan, value);
+			if (EFI_ERROR(ret))
+				break;
+
+			state = INSTALLER_STATE_REGION_CONFIRM;
+			break;
+
+		case INSTALLER_STATE_REGION_CONFIRM:
+			plan->phase = INSTALLER_PHASE_CONFIRM;
+			installer_menu_begin_screen();
+			installer_menu_show_region_confirm(plan);
+
+			ret = installer_menu_wait_key(&key);
+			if (EFI_ERROR(ret))
+				break;
+
+			if (key.ch == L'Y' || key.ch == L'y') {
+				plan->region_confirmed = TRUE;
+				state = INSTALLER_STATE_PRECHECK;
+			} else {
+				state = INSTALLER_STATE_MAIN;
+			}
+			break;
+
+		case INSTALLER_STATE_ERASE_1:
+			plan->phase = INSTALLER_PHASE_CONFIRM;
+			installer_menu_begin_screen();
+			installer_menu_show_erase_confirm_1(plan);
+
+			ret = installer_menu_wait_key(&key);
+			if (EFI_ERROR(ret))
+				break;
+
+			if (key.ch == L'Y' || key.ch == L'y') {
+				plan->erase_confirm_1 = TRUE;
+				state = INSTALLER_STATE_ERASE_2;
+			} else {
+				state = INSTALLER_STATE_MAIN;
+			}
+			break;
+
+		case INSTALLER_STATE_ERASE_2:
+			plan->phase = INSTALLER_PHASE_CONFIRM;
+			installer_menu_begin_screen();
+			installer_menu_show_erase_confirm_2(plan);
+
+			ret = installer_menu_read_line(line, ARRAY_SIZE(line),
+						       &escape);
+			if (EFI_ERROR(ret))
+				break;
+
+			if (escape) {
+				state = INSTALLER_STATE_MAIN;
+				break;
+			}
+
+			if (StrCmp(line, L"ERASE")) {
+				show_error("Confirmation",
+					   "The confirmation text did not match.",
+					   "No changes have been made to the disk.");
+				state = INSTALLER_STATE_MAIN;
+				break;
+			}
+
+			plan->erase_confirm_2 = TRUE;
+
+			ret = prepare_layout(plan, 0);
+			if (EFI_ERROR(ret)) {
+				state = INSTALLER_STATE_MAIN;
+				break;
+			}
+
+			state = INSTALLER_STATE_PRECHECK;
+			break;
+
+		case INSTALLER_STATE_PRECHECK:
+			plan->phase = INSTALLER_PHASE_PRECHECK;
+
+			if (plan->mode == INSTALLER_MODE_WHOLE_DISK &&
+			    (!plan->erase_confirm_1 || !plan->erase_confirm_2)) {
+				show_error("Confirmation",
+					   "Both confirmations are required.",
+					   "No changes have been made to the disk.");
+				state = INSTALLER_STATE_MAIN;
+				break;
+			}
+
+			if (plan->mode == INSTALLER_MODE_REGION &&
+			    !plan->region_confirmed) {
+				show_error("Confirmation",
+					   "The installation was not confirmed.",
+					   "No changes have been made to the disk.");
+				state = INSTALLER_STATE_MAIN;
+				break;
+			}
+
+			ret = installer_plan_precheck(plan, file_io_interface);
+			if (EFI_ERROR(ret)) {
+				show_error("Pre-check", plan->last_error,
+					   "No changes have been made to the disk.");
+				state = INSTALLER_STATE_MAIN;
+				break;
+			}
+
+			state = INSTALLER_STATE_INSTALL;
+			break;
+
+		case INSTALLER_STATE_INSTALL:
+			ret = run_install(plan, batch_file);
+			if (EFI_ERROR(ret)) {
+				efi_snprintf(detail, sizeof(detail),
+					     (CHAR8 *)"%a (status %r)",
+					     session_failed_cmd[0] ?
+					     session_failed_cmd :
+					     (CHAR8 *)"Installation failed", ret);
+				show_error("Installation", detail,
+					   "The disk may have been modified. Press any key to rescan.");
+				session_reset();
+				state = INSTALLER_STATE_SCAN;
+				break;
+			}
+
+			state = INSTALLER_STATE_DONE;
+			break;
+
+		case INSTALLER_STATE_DONE:
+			plan->phase = INSTALLER_PHASE_DONE;
+			installer_menu_begin_screen();
+			installer_menu_show_done(plan);
+			wait_any_key();
+
+			session_reset();
+			state = INSTALLER_STATE_SCAN;
+			break;
+		}
+	}
+}
+
 EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *_table)
 {
 	EFI_STATUS ret;
 	EFI_LOADED_IMAGE *loaded_img = NULL;
 	CHAR8 *options, *buf;
-	UINTN i;
-	void *bootimage;
-	void *efiimage;
-	UINTN imagesize;
-	enum boot_target target;
-	BOOLEAN include_self = FALSE;
+	UINTN i, size;
+	struct installer_plan plan;
+	CHAR16 *batch_file = (CHAR16 *)INSTALLER_BATCH_FILE;
+	BOOLEAN reboot_requested = FALSE;
 
 	InitializeLib(image, _table);
 	g_parent_image = image;
@@ -1108,7 +1864,7 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *_table)
 	}
 
 	/* Prepare parameters. */
-	UINTN size = StrLen(loaded_img->LoadOptions) + 1;
+	size = StrLen(loaded_img->LoadOptions) + 1;
 	buf = options = AllocatePool(size);
 	if (!options) {
 		error(L"Unable to allocate buffer for parameters");
@@ -1123,29 +1879,56 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *_table)
 	if (options)
 		skip_whitespace((char **)&options);
 
-	/* Check options before build and run commands */
-	if (options) {
-		if (!strncmp(options, "-i", 2)) {
-			include_self = TRUE;
-			options += 2;
-			skip_whitespace((char **)&options);
+	/* The installer only installs through its own menu: '-i' and any
+	   other option that used to select a disk is not honoured. */
+	if (options && (!strncmp(options, "--help", 6) ||
+			!strncmp(options, "-h", 2))) {
+		Print(L"Usage: installer [--batch FILE]\n");
+		Print(L"  Zendroid 16 installer: the installation is always\n");
+		Print(L"  driven by the on-screen menu.\n");
+		FreePool(buf);
+		return EFI_SUCCESS;
+	}
+
+	if (options && (!strncmp(options, "--version", 9) ||
+			!strncmp(options, "-v", 2))) {
+		Print(L"%s\n", KERNELFLINGER_VERSION);
+		FreePool(buf);
+		return EFI_SUCCESS;
+	}
+
+	if (options && (!strncmp(options, "--batch", 7) ||
+			!strncmp(options, "-b", 2))) {
+		char *file = options + (options[1] == '-' ? 7 : 2);
+
+		skip_whitespace(&file);
+		if (*file) {
+			CHAR16 *name = stra_to_str(file);
+
+			if (name)
+				batch_file = name;
 		}
 	}
 
-	if (!options || *options == '\0')
-		options = build_default_options();
-	store_command((char *)options, NULL);
+	FreePool(buf);
+	buf = NULL;
 
-	/* Set do not install to the device which is loaded from */
-	if (!include_self)
-		set_exclude_device(loaded_img->DeviceHandle);
+	/* The firmware watchdog must not reboot us while the user reads
+	   the menu. */
+	ret = uefi_call_wrapper(BS->SetWatchdogTimer, 4, 0, 0, 0, NULL);
+	if (EFI_ERROR(ret) && ret != EFI_UNSUPPORTED)
+		efi_perror(ret, L"Couldn't disable watchdog timer");
+
+	installer_menu_init();
+
+	memset_s(&plan, sizeof(plan), 0, sizeof(plan));
 
 #ifdef USE_TPM
 	if (!is_live_boot()) {
 		ret = tpm2_init();
 		if (EFI_ERROR(ret) && ret != EFI_NOT_FOUND) {
 			efi_perror(ret, L"Failed to init TPM, exit");
-			goto exit;
+			return ret;
 		}
 	}
 #endif
@@ -1153,29 +1936,29 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *_table)
 	ret = set_device_security_info(NULL);
 	if (EFI_ERROR(ret)) {
 		efi_perror(ret, L"Failed to init security info, exit");
-		goto exit;
-	}
-
-	/* Initialize slot management. */
-	ret = slot_init();
-	if (EFI_ERROR(ret)) {
-		efi_perror(ret, L"Slot management initialization failed");
-		goto exit;
-	}
-
-	/* Run the fastboot library. */
-	ret = fastboot_start(&bootimage, &efiimage, &imagesize, &target);
-	if (EFI_ERROR(ret))
-		goto exit;
-
-	if (target != UNKNOWN_TARGET)
-		reboot_to_target(target, EfiResetCold);
-
-exit:
-	FreePool(buf);
-	if (EFI_ERROR(ret))
 		return ret;
-	return last_cmd_succeeded ? EFI_SUCCESS : EFI_INVALID_PARAMETER;
+	}
+
+	for (;;) {
+		session_reset();
+		installer_plan_reset(&plan);
+		installer_disks_free();
+
+		run_round(&plan, loaded_img->DeviceHandle, batch_file,
+			  &reboot_requested);
+
+		if (reboot_requested)
+			break;
+	}
+
+	installer_plan_free(&plan);
+	installer_disks_free();
+
+	/* Only a fresh Esc on the main menu gets here. */
+	uefi_call_wrapper(RT->ResetSystem, 4, EfiResetCold, EFI_SUCCESS, 0,
+			  NULL);
+
+	return EFI_SUCCESS;
 }
 
 /* Installer transport abstraction. */
@@ -1210,14 +1993,16 @@ EFI_STATUS installer_transport_stop(void)
 	return EFI_SUCCESS;
 }
 
-EFI_STATUS installer_transport_run(void)
+EFI_STATUS installer_transport_run(UINT32 *state)
 {
-	static BOOLEAN initialized = FALSE;
 	EFI_STATUS ret;
 	char *cmd;
 	UINTN cmd_len;
 
-	if (!initialized) {
+	if (state)
+		*state = 1;
+
+	if (!transport_initialized) {
 		ret = installer_replace_functions();
 		if (EFI_ERROR(ret))
 			return ret;
@@ -1225,16 +2010,25 @@ EFI_STATUS installer_transport_run(void)
 			fastboot_fail("Failed to get the flash handle");
 			return ret;
 		}
-		initialized = TRUE;
+		transport_initialized = TRUE;
 	}
 
 	if (current_command > 0) {
 		flush_tx_buffer();
-		if (last_cmd_succeeded)
+		if (last_cmd_succeeded) {
 			Print(L"Command successfully executed\n");
-		else {
-			if (!commands[current_command - 1].optional)
+			installer_after_command(commands[current_command - 1].cmd);
+			if (session_failed)
 				goto stop;
+		} else {
+			if (!commands[current_command - 1].optional) {
+				session_failed = TRUE;
+				efi_snprintf(session_failed_cmd,
+					     sizeof(session_failed_cmd),
+					     (CHAR8 *)"Command failed: %a",
+					     commands[current_command - 1].cmd);
+				goto stop;
+			}
 			Print(L"Command failed but is optional\n");
 		}
 	}

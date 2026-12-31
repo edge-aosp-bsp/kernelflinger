@@ -169,7 +169,6 @@ static const struct ux_prompt {
 	[LIVE_BOOT_CODE]		=	{ &COLOR_ORANGE,	live_boot_message}
 };
 
-static const char *VENDOR_IMG_NAME = "splash_intel";
 static const char *LOW_BATTERY_IMG_NAME = "low_battery";
 static const char *EMPTY_BATTERY_IMG_NAME = "empty_battery";
 
@@ -237,10 +236,9 @@ static EFI_STATUS display_text(UINT32 error_code,
 
 	ui_clear_screen();
 
-	vendor = ui_image_get(VENDOR_IMG_NAME);
+	vendor = ui_vendor_image_get();
 	if (!vendor) {
-		efi_perror(EFI_UNSUPPORTED, L"Unable to load '%a' image",
-			   VENDOR_IMG_NAME);
+		efi_perror(EFI_UNSUPPORTED, L"Unable to load vendor logo");
 		return EFI_UNSUPPORTED;
 	}
 
@@ -249,6 +247,10 @@ static EFI_STATUS display_text(UINT32 error_code,
 		 * text area on the right */
 		width = (swidth / 2) - (2 * wmargin);
 		height = vendor->height * width / vendor->width;
+		if (height > sheight - (2 * hmargin)) {
+			height = sheight - (2 * hmargin);
+			width = vendor->width * height / vendor->height;
+		}
 		y = (sheight / 2) - (height / 2);
 		ui_image_draw_scale(vendor, wmargin, y , width, height);
 		x = swidth / 2 + wmargin;
@@ -257,6 +259,10 @@ static EFI_STATUS display_text(UINT32 error_code,
 		 * text area below it */
 		height = sheight / 3;
 		width = vendor->width * height / vendor->height;
+		if (width > swidth - (2 * wmargin)) {
+			width = swidth - (2 * wmargin);
+			height = vendor->height * width / vendor->width;
+		}
 		x = (swidth / 2) - (width / 2);
 		y = hmargin;
 		ui_image_draw_scale(vendor, x, y , width, height);
@@ -513,7 +519,7 @@ enum boot_target ux_prompt_user_for_boot_target(enum ux_error_code code) {
 	while (1) {
 #ifdef CRASHMODE_USE_ADB
 		if (adb_initialized) {
-			ret = adb_run();
+			ret = adb_run(NULL);
 			if (EFI_ERROR(ret))
 				break;
 

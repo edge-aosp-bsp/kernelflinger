@@ -40,6 +40,7 @@
 #include "gpt.h"
 #include "intel_variables.h"
 #include "android.h"
+#include "tpm2_security.h"
 
 static cmdlist_t cmdlist;
 
@@ -114,6 +115,40 @@ EFI_STATUS change_device_state(enum device_state new_state, BOOLEAN interactive)
 	}
 #endif
 
+	if (UNLOCKED == new_state) {
+		info(L"Erasing rollback index...");
+
+/*
+ * Accroding to AVB_AB implementation, only 2 rollback slots will be used,
+ * we reset 2 possible slots only.
+ */
+		for (int slot = 0; slot < 2; slot++) {
+			uint64_t idx;
+			if (tee_tpm) {
+				ret = tee_read_rollback_index_tpm2(slot, &idx);
+				if (EFI_SUCCESS == ret) {
+					ret = tee_write_rollback_index_tpm2(slot, 0);
+					if (EFI_ERROR(ret))
+						return ret;
+				}
+			} else if (andr_tpm) {
+				ret = read_rollback_index_tpm2(slot, &idx);
+				if (EFI_SUCCESS == ret) {
+					ret = write_rollback_index_tpm2(slot, 0);
+					if (EFI_ERROR(ret))
+						return ret;
+				}
+			} else {
+				ret = read_efi_rollback_index(slot, &idx);
+				if (EFI_SUCCESS == ret) {
+					ret = write_efi_rollback_index(slot, 0);
+					if (EFI_ERROR(ret))
+						return ret;
+				}
+			}
+		}
+	}
+
 	ret = set_current_state(new_state);
 	if (EFI_ERROR(ret)) {
 		if (interactive)
@@ -179,7 +214,7 @@ static BOOLEAN frp_allows_unlock()
 	 * .dio object is a handle to the beginning of the disk */
 	offset = ((gparti.part.ending_lba + 1) * gparti.bio->Media->BlockSize) - 1;
 	ret = uefi_call_wrapper(gparti.dio->ReadDisk, 5, gparti.dio,
-				gparti.bio->Media->MediaId, offset,
+				gparti.bio->Media->MediaId, vm_offset + offset,
 				sizeof(persist_byte), &persist_byte);
 	if (EFI_ERROR(ret)) {
 		/* Pathological if this fails, GPT screwed up? */
@@ -233,13 +268,18 @@ static void cmd_unlock(__attribute__((__unused__)) INTN argc,
 #endif
 		change_device_state(UNLOCKED, TRUE);
 	} else {
-#ifdef USER
+/*#ifdef USER
 		fastboot_fail("Unlocking device not allowed");
-#else
-		fastboot_info("Unlock protection is set");
-		fastboot_info("Unlocking anyway since this is not a User build");
-		change_device_state(UNLOCKED, TRUE);
-#endif
+#else*/
+		/* user_build is from boot parameters to compatible for CIV and IVI */
+		if (user_build) {
+			fastboot_fail("Unlocking device not allowed");
+		} else {
+			fastboot_info("Unlock protection is set");
+			fastboot_info("Unlocking anyway since this is not a User build");
+			change_device_state(UNLOCKED, TRUE);
+		}
+//#endif
 	}
 }
 

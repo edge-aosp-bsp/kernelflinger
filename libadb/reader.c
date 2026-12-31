@@ -327,8 +327,10 @@ static EFI_STATUS ram_open(reader_ctx_t *ctx, UINTN argc, char **argv)
 
 static EFI_STATUS ram_read(reader_ctx_t *ctx, unsigned char **buf, UINT64 *len)
 {
-	struct ram_priv *priv = ctx->private;
+	struct ram_priv *priv;
 	struct chunk_header *chunk;
+
+	priv = (struct ram_priv *)ctx->private;
 
 	/* First byte, send the sparse header */
 	if (ctx->cur == 0) {
@@ -347,6 +349,9 @@ static EFI_STATUS ram_read(reader_ctx_t *ctx, unsigned char **buf, UINT64 *len)
 			error(L"Invalid parameter in %a", __func__);
 			return EFI_INVALID_PARAMETER;
 		}
+
+		if (priv->cur_chunk >= (MAX_MEMORY_REGION_NB-1))
+			return EFI_INVALID_PARAMETER;
 
 		chunk = &priv->chunks[priv->cur_chunk++];
 		*buf = (unsigned char *)chunk;
@@ -518,7 +523,6 @@ static EFI_STATUS vmcore_build_header(reader_ctx_t *ctx, void *priv_p)
 
 		if (priv->m.end && end > priv->m.end) {
 			length -= end - priv->m.end;
-			end = priv->m.end;
 		}
 
 		priv->hdr.phnum++;
@@ -576,12 +580,18 @@ static EFI_STATUS vmcore_read(reader_ctx_t *ctx, unsigned char **buf, UINT64 *le
 
 	/* Start new memory region */
 	if (priv->m.cur == priv->m.cur_end) {
-		if (priv->cur_phdr == priv->hdr.phnum - 1) {
+		if (priv->cur_phdr >= priv->hdr.phnum - 1) {
 			error(L"Invalid parameter in %a", __func__);
 			return EFI_INVALID_PARAMETER;
 		}
 
 		priv->cur_phdr++;
+
+		// Ensure priv->cur_phdr is within bounds before using it as an index
+		if (priv->cur_phdr < 0 || priv->cur_phdr >= priv->hdr.phnum) {
+			error(L"Invalid parameter in %a: cur_phdr out of bounds", __func__);
+			return EFI_INVALID_PARAMETER;
+		}
 		priv->m.cur = priv->phdr[priv->cur_phdr].paddr;
 		priv->m.cur_end = priv->m.cur + priv->phdr[priv->cur_phdr].memsz;
 	}
@@ -728,7 +738,7 @@ static EFI_STATUS efivar_find(CHAR16 *varname, EFI_GUID *guid_p)
 	EFI_STATUS ret;
 	UINTN bufsize, namesize;
 	CHAR16 *name;
-	EFI_GUID guid;
+	EFI_GUID guid={0};
 	BOOLEAN found = FALSE;
 	EFI_GUID found_guid;
 

@@ -32,7 +32,6 @@
 #include <efiapi.h>
 #include <efilib.h>
 #include "security_interface.h"
-#include "rpmb_storage.h"
 #include "life_cycle.h"
 #include "security.h"
 
@@ -110,7 +109,7 @@ EFI_STATUS parse_rpmb_key_from_boot_param(IN VOID * boot_param)
 						efi_perror(ret, L"RpmbSeedInfo is NULL");
 						return ret;
 					}
-					if (num_rpmb_key < RPMB_MAX_PARTITION_NUMBER + 1) {
+					if (num_rpmb_key < RPMB_MAX_PARTITION_NUMBER) {
 						ret = memcpy_s(rpmb_key[num_rpmb_key], sizeof(rpmb_key), RpmbSeedInfo,
 									   RPMB_KEY_SIZE);
 						if (EFI_ERROR(ret))
@@ -162,7 +161,7 @@ EFI_STATUS set_device_security_info(IN VOID * sbl_cmdline_seed_rpmb)
 
 EFI_STATUS set_device_security_info(__attribute__((unused)) IN VOID * security_data)
 {
-	return EFI_UNSUPPORTED;
+	return EFI_SUCCESS;
 }
 #endif
 
@@ -183,6 +182,7 @@ BOOLEAN is_platform_secure_boot_enabled(VOID)
 
 	debug(L"Getting platform secure boot to value[%d], size[%d]", value, cursize);
 
+	FreePool(curdata);
 	return value == 1;
 }
 

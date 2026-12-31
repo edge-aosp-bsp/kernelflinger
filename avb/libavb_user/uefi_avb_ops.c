@@ -28,12 +28,11 @@
 #include "uefi_avb_util.h"
 #include "vars.h"
 #include "gpt.h"
+#include "storage.h"
 #include "lib.h"
 #include "log.h"
 #include "security.h"
-#ifdef USE_TPM
 #include "tpm2_security.h"
-#endif
 
 extern char _binary_avb_pk_start;
 extern char _binary_avb_pk_end;
@@ -46,6 +45,7 @@ static AvbIOResult read_from_partition(__attribute__((unused)) AvbOps* ops,
                                        size_t num_bytes,
                                        void* buf,
                                        size_t* out_num_read) {
+  AvbIOResult ret;
   EFI_STATUS efi_ret;
   struct gpt_partition_interface gpart;
   int64_t partition_size;
@@ -65,7 +65,8 @@ static AvbIOResult read_from_partition(__attribute__((unused)) AvbOps* ops,
   efi_ret = gpt_get_partition_by_label(label, &gpart, LOGICAL_UNIT_USER);
   if (EFI_ERROR(efi_ret)) {
     error(L"Partition %s not found", label);
-    return AVB_IO_RESULT_ERROR_NO_SUCH_PARTITION;
+    ret = AVB_IO_RESULT_ERROR_NO_SUCH_PARTITION;
+    goto failed;
   }
 
   partition_size =
@@ -75,7 +76,8 @@ static AvbIOResult read_from_partition(__attribute__((unused)) AvbOps* ops,
   if (offset_from_partition < 0) {
     if ((-offset_from_partition) > partition_size) {
       avb_error("Offset outside range.\n");
-      return AVB_IO_RESULT_ERROR_RANGE_OUTSIDE_PARTITION;
+      ret = AVB_IO_RESULT_ERROR_RANGE_OUTSIDE_PARTITION;
+      goto failed;
     }
     offset_from_partition = partition_size - (-offset_from_partition);
   }
@@ -93,17 +95,22 @@ static AvbIOResult read_from_partition(__attribute__((unused)) AvbOps* ops,
       5,
       gpart.dio,
       gpart.bio->Media->MediaId,
-      (gpart.part.starting_lba * gpart.bio->Media->BlockSize) +
-          offset_from_partition,
+      vm_offset + (gpart.part.starting_lba * gpart.bio->Media->BlockSize) +
+                offset_from_partition,
       *out_num_read,
       buf);
   if (EFI_ERROR(efi_ret)) {
     avb_error("Could not read from Disk.\n");
     *out_num_read = 0;
-    return AVB_IO_RESULT_ERROR_IO;
+    ret = AVB_IO_RESULT_ERROR_IO;
+    goto failed;
   }
-
+  FreePool((VOID *)label);
   return AVB_IO_RESULT_OK;
+
+failed:
+  FreePool((VOID *)label);
+  return ret;
 }
 
 static AvbIOResult write_to_partition(__attribute__((unused)) AvbOps* ops,
@@ -111,6 +118,7 @@ static AvbIOResult write_to_partition(__attribute__((unused)) AvbOps* ops,
                                       int64_t offset_from_partition,
                                       size_t num_bytes,
                                       const void* buf) {
+  AvbIOResult ret;
   EFI_STATUS efi_ret;
   struct gpt_partition_interface gpart;
   uint64_t partition_size;
@@ -128,7 +136,8 @@ static AvbIOResult write_to_partition(__attribute__((unused)) AvbOps* ops,
   efi_ret = gpt_get_partition_by_label(label, &gpart, LOGICAL_UNIT_USER);
   if (EFI_ERROR(efi_ret)) {
     error(L"Partition %s not found", label);
-    return AVB_IO_RESULT_ERROR_NO_SUCH_PARTITION;
+    ret = AVB_IO_RESULT_ERROR_NO_SUCH_PARTITION;
+    goto failed;
   }
 
   partition_size =
@@ -138,7 +147,8 @@ static AvbIOResult write_to_partition(__attribute__((unused)) AvbOps* ops,
   if (offset_from_partition < 0) {
     if ((-offset_from_partition) > (int)partition_size) {
       avb_error("Offset outside range.\n");
-      return AVB_IO_RESULT_ERROR_RANGE_OUTSIDE_PARTITION;
+      ret = AVB_IO_RESULT_ERROR_RANGE_OUTSIDE_PARTITION;
+      goto failed;
     }
     offset_from_partition = partition_size - (-offset_from_partition);
   }
@@ -148,7 +158,19 @@ static AvbIOResult write_to_partition(__attribute__((unused)) AvbOps* ops,
    */
   if (num_bytes > partition_size - offset_from_partition) {
     avb_error("Cannot write beyond partition boundary.\n");
-    return AVB_IO_RESULT_ERROR_RANGE_OUTSIDE_PARTITION;
+    ret = AVB_IO_RESULT_ERROR_RANGE_OUTSIDE_PARTITION;
+    goto failed;
+  }
+
+  efi_ret = installer_guard_check_io(
+      gpart.handle, gpart.bio,
+      vm_offset + (gpart.part.starting_lba * gpart.bio->Media->BlockSize) +
+          offset_from_partition,
+      num_bytes);
+  if (EFI_ERROR(efi_ret)) {
+    avb_error("Installer guard refused the write.\n");
+    ret = AVB_IO_RESULT_ERROR_IO;
+    goto failed;
   }
 
   efi_ret = uefi_call_wrapper(
@@ -156,17 +178,22 @@ static AvbIOResult write_to_partition(__attribute__((unused)) AvbOps* ops,
       5,
       gpart.dio,
       gpart.bio->Media->MediaId,
-      (gpart.part.starting_lba * gpart.bio->Media->BlockSize) +
+      vm_offset + (gpart.part.starting_lba * gpart.bio->Media->BlockSize) +
           offset_from_partition,
       num_bytes,
       (void *)buf);
 
   if (EFI_ERROR(efi_ret)) {
     avb_error("Could not write to Disk.\n");
-    return AVB_IO_RESULT_ERROR_IO;
+    ret = AVB_IO_RESULT_ERROR_IO;
+    goto failed;
   }
-
+  FreePool((VOID *)label);
   return AVB_IO_RESULT_OK;
+
+failed:
+  FreePool((VOID *)label);
+  return ret;
 }
 
 static AvbIOResult get_size_of_partition(__attribute__((unused)) AvbOps* ops,
@@ -188,6 +215,7 @@ static AvbIOResult get_size_of_partition(__attribute__((unused)) AvbOps* ops,
   efi_ret = gpt_get_partition_by_label(label, &gpart, LOGICAL_UNIT_USER);
   if (EFI_ERROR(efi_ret)) {
     error(L"Partition %s not found", label);
+    FreePool((VOID *)label);
     return AVB_IO_RESULT_ERROR_NO_SUCH_PARTITION;
   }
 
@@ -198,7 +226,7 @@ static AvbIOResult get_size_of_partition(__attribute__((unused)) AvbOps* ops,
   if (out_size != NULL) {
     *out_size = partition_size;
   }
-
+  FreePool((VOID *)label);
   return AVB_IO_RESULT_OK;
 }
 
@@ -239,11 +267,12 @@ static AvbIOResult read_rollback_index(__attribute__((unused)) AvbOps* ops,
   if (is_live_boot())
     ret = EFI_NOT_FOUND;
   else {
-#ifdef USE_TPM
-    ret = read_rollback_index_tpm2(rollback_index_slot, out_rollback_index);
-#else
-    ret = read_efi_rollback_index(rollback_index_slot, out_rollback_index);
-#endif
+    if (tee_tpm)
+      ret = tee_read_rollback_index_tpm2(rollback_index_slot, out_rollback_index);
+    else if (andr_tpm)
+      ret = read_rollback_index_tpm2(rollback_index_slot, out_rollback_index);
+    else
+      ret = read_efi_rollback_index(rollback_index_slot, out_rollback_index);
   }
 
   if (ret == EFI_NOT_FOUND) {
@@ -269,11 +298,12 @@ static AvbIOResult write_rollback_index(__attribute__((unused)) AvbOps* ops,
   if (is_live_boot())
     ret = EFI_SUCCESS;
   else {
-#ifdef USE_TPM
-    ret = write_rollback_index_tpm2(rollback_index_slot, rollback_index);
-#else
-    ret = write_efi_rollback_index(rollback_index_slot, rollback_index);
-#endif
+    if (tee_tpm)
+      ret = tee_write_rollback_index_tpm2(rollback_index_slot, rollback_index);
+    else if (andr_tpm)
+      ret = write_rollback_index_tpm2(rollback_index_slot, rollback_index);
+    else
+      ret = write_efi_rollback_index(rollback_index_slot, rollback_index);
   }
   if (EFI_ERROR(ret)) {
     efi_perror(ret, L"Couldn't write rollback index");
@@ -299,6 +329,7 @@ static AvbIOResult get_unique_guid_for_partition(__attribute__((unused)) AvbOps*
                                                  const char* partition,
                                                  char* guid_buf,
                                                  size_t guid_buf_size) {
+  AvbIOResult ret;
   EFI_STATUS efi_ret;
   struct gpt_partition_interface gpart;
   uint8_t * unique_guid;
@@ -318,12 +349,14 @@ static AvbIOResult get_unique_guid_for_partition(__attribute__((unused)) AvbOps*
   efi_ret = gpt_get_partition_by_label(label, &gpart, LOGICAL_UNIT_USER);
   if (EFI_ERROR(efi_ret)) {
     error(L"Partition %s not found", label);
-    return AVB_IO_RESULT_ERROR_IO;
+    ret = AVB_IO_RESULT_ERROR_IO;
+    goto failed;
   }
 
   if (guid_buf_size < 37) {
     avb_error("GUID buffer size too small.\n");
-    return AVB_IO_RESULT_ERROR_IO;
+    ret = AVB_IO_RESULT_ERROR_IO;
+    goto failed;
   }
 
   unique_guid =(uint8_t *)&(gpart.part.unique);
@@ -351,7 +384,13 @@ static AvbIOResult get_unique_guid_for_partition(__attribute__((unused)) AvbOps*
   set_hex(guid_buf + 32, unique_guid[14]);
   set_hex(guid_buf + 34, unique_guid[15]);
   guid_buf[36] = '\0';
+
+  FreePool((VOID *)label);
   return AVB_IO_RESULT_OK;
+
+failed:
+  FreePool((VOID *)label);
+  return ret;
 }
 
 AvbOps* uefi_avb_ops_new(void) {

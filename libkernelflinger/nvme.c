@@ -248,3 +248,100 @@ struct storage STORAGE(STORAGE_NVME) = {
 };
 
 
+
+/*
+ * Installer helpers.  They only expose information that is already
+ * available through the NVMe device path and the pass-through protocol;
+ * the generic NVMe probing above is left untouched.
+ */
+EFI_STATUS nvme_get_namespace_id(EFI_DEVICE_PATH *p, UINT32 *nsid)
+{
+	NVME_NAMESPACE_DEVICE_PATH *nvme_dp;
+
+	if (!p || !nsid)
+		return EFI_INVALID_PARAMETER;
+
+	nvme_dp = get_nvme_device_path(p);
+	if (!nvme_dp)
+		return EFI_NOT_FOUND;
+
+	*nsid = nvme_dp->NamespaceId;
+
+	return EFI_SUCCESS;
+}
+
+/* NVMe identification strings are space padded and not NUL terminated. */
+static void nvme_copy_string(CHAR8 *dst, UINTN dst_size, const UINT8 *src,
+			     UINTN src_size)
+{
+	UINTN i, len = 0;
+
+	if (!dst || !dst_size)
+		return;
+
+	while (len < src_size && src[len] != ' ' && src[len] != '\0')
+		len++;
+
+	if (len > dst_size - 1)
+		len = dst_size - 1;
+
+	for (i = 0; i < len; i++)
+		dst[i] = (CHAR8)src[i];
+	dst[len] = '\0';
+}
+
+EFI_STATUS nvme_get_disk_info(EFI_DEVICE_PATH *p, CHAR8 *model, UINTN model_size,
+			      CHAR8 *serial, UINTN serial_size)
+{
+	EFI_STATUS Status;
+	EFI_NVM_EXPRESS_PASS_THRU_PROTOCOL *NvmePassthru;
+	NVME_ADMIN_CONTROLLER_DATA *CtrlData;
+	EFI_NVM_EXPRESS_PASS_THRU_COMMAND_PACKET CommandPacket;
+	EFI_NVM_EXPRESS_COMMAND Command;
+	EFI_NVM_EXPRESS_COMPLETION Completion;
+
+	if (!p || !model || !serial || !model_size || !serial_size)
+		return EFI_INVALID_PARAMETER;
+
+	model[0] = '\0';
+	serial[0] = '\0';
+
+	Status = get_nvme_passthru(p, (VOID **)&NvmePassthru);
+	if (EFI_ERROR(Status))
+		return Status;
+
+	CtrlData = AllocateZeroPool(sizeof(*CtrlData));
+	if (!CtrlData)
+		return EFI_OUT_OF_RESOURCES;
+
+	ZeroMem(&CommandPacket, sizeof(CommandPacket));
+	ZeroMem(&Command, sizeof(Command));
+	ZeroMem(&Completion, sizeof(Completion));
+
+	Command.Cdw0.Opcode = NVME_ADMIN_IDENTIFY_CMD;
+	Command.Nsid = 0;
+
+	CommandPacket.NvmeCmd = &Command;
+	CommandPacket.NvmeCompletion = &Completion;
+	CommandPacket.TransferBuffer = (VOID *)CtrlData;
+	CommandPacket.TransferLength = sizeof(*CtrlData);
+	CommandPacket.CommandTimeout = NVME_GENERIC_TIMEOUT;
+	CommandPacket.QueueType = NVME_ADMIN_QUEUE;
+
+	/* Set bit 0 (Cns bit) to 1 to identify a controller */
+	Command.Cdw10 = 1;
+	Command.Flags = CDW10_VALID;
+
+	Status = NvmePassthru->PassThru(NvmePassthru, NVME_CONTROLLER_ID,
+					&CommandPacket, NULL);
+	if (!EFI_ERROR(Status)) {
+		nvme_copy_string(model, model_size, CtrlData->Mn,
+				 sizeof(CtrlData->Mn));
+		nvme_copy_string(serial, serial_size, CtrlData->Sn,
+				 sizeof(CtrlData->Sn));
+	}
+
+	FreePool(CtrlData);
+
+	return Status;
+}

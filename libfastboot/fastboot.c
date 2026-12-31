@@ -58,11 +58,12 @@
 #endif
 #include "timer.h"
 #include "android.h"
+#include "libavb_ab/libavb_ab.h"
 
 /* size of "INFO" "OKAY" or "FAIL" */
 #define CODE_LENGTH 4
 #define INFO_PAYLOAD (MAGIC_LENGTH - CODE_LENGTH)
-#define MAX_VARIABLE_LENGTH 64
+#define MAX_VARIABLE_LENGTH 256
 #if defined(IOC_USE_SLCAN) || defined(IOC_USE_CBC)
 #define TIMEOUT 5
 #endif
@@ -423,6 +424,34 @@ const char* fastboot_slot_get_active()
 	return p;
 }
 
+static int can_erase_or_flash_partition(CHAR16 *label)
+{
+	struct AvbABOps ab_ops;
+	AvbOps *ops;
+	int ret = 1;
+
+	ab_ops.read_ab_metadata = avb_ab_data_read;
+	ab_ops.write_ab_metadata = avb_ab_data_write;
+
+	ops = uefi_avb_ops_new();
+	if (ops == NULL) {
+		error(L"Error allocating AvbOps when slot_init.");
+		return 0;
+	}
+	ab_ops.ops = ops;
+
+	if (!StrCmp(label, L"userdata") ||
+                        !StrCmp(label, L"misc") ||
+                        !StrCmp(label, L"metadata")) {
+		uint8_t status = avb_ab_get_snapshot_merge_status(&ab_ops);
+		if (status == SNAPSHOTTED || status == MERGING)
+			ret = 0;
+	}
+
+	uefi_avb_ops_free(ops);
+	return ret;
+}
+
 static EFI_STATUS publish_slots(void)
 {
 	struct descriptor {
@@ -486,14 +515,16 @@ static EFI_STATUS publish_slots(void)
 
 static EFI_STATUS publish_partsize(void)
 {
-	EFI_STATUS ret;
-	struct gpt_partition_interface *gparti;
+	EFI_STATUS ret = EFI_SUCCESS;
+	struct gpt_partition_interface *gparti = NULL;
 	UINTN part_count;
 	UINTN i;
 
 	ret = gpt_list_partition(&gparti, &part_count, LOGICAL_UNIT_USER);
-	if (EFI_ERROR(ret) || part_count == 0)
-		return EFI_SUCCESS;
+	if (EFI_ERROR(ret) || part_count == 0) {
+		ret = EFI_SUCCESS;
+		goto out;
+	}
 
 	for (i = 0; i < part_count; i++) {
 		UINT64 size;
@@ -503,23 +534,27 @@ static EFI_STATUS publish_partsize(void)
 
 		ret = publish_part(gparti[i].part.name, size, &gparti[i].part.type);
 		if (EFI_ERROR(ret))
-			return ret;
+			goto out;
 
 		/* stay compatible with userdata/data naming */
 		if (!StrCmp(gparti[i].part.name, L"data")) {
 			ret = publish_part(L"userdata", size, &gparti[i].part.type);
-			if (EFI_ERROR(ret))
-				return ret;
+			if (EFI_ERROR(ret)) {
+				goto out;
+			}
 		} else if (!StrCmp(gparti[i].part.name, L"userdata")) {
 			ret = publish_part(L"data", size, &gparti[i].part.type);
-			if (EFI_ERROR(ret))
-				return ret;
+			if (EFI_ERROR(ret)) {
+				goto out;
+			}
 		}
 	}
 
-	FreePool(gparti);
+out:
+	if (gparti)
+		FreePool(gparti);
 
-	return EFI_SUCCESS;
+	return ret;
 }
 
 static const char *get_battery_voltage_var()
@@ -784,22 +819,33 @@ static void cmd_flash(INTN argc, CHAR8 **argv)
 		fastboot_fail("Invalid parameter");
 		return;
 	}
-#ifndef FASTBOOT_FOR_NON_ANDROID
-	if (get_current_state() == LOCKED &&
-	    !is_in_white_list(argv[1], flash_locked_whitelist)) {
-		error(L"Flash %a is prohibited in %a state.", argv[1],
-		      get_current_state_string());
-		fastboot_fail("Prohibited command in %a state.", get_current_state_string());
-		return;
-	}
-#endif
 	label = stra_to_str((CHAR8*)argv[1]);
 	if (!label) {
 		error(L"Failed to get label %a", argv[1]);
 		fastboot_fail("Allocation error");
 		return;
 	}
+
+#ifndef FASTBOOT_FOR_NON_ANDROID
+	if (get_current_state() == LOCKED &&
+	    !is_in_white_list(argv[1], flash_locked_whitelist) &&
+	    !installer_guard_label_allowed(label)) {
+		error(L"Flash %a is prohibited in %a state.", argv[1],
+		      get_current_state_string());
+		fastboot_fail("Prohibited command in %a state.", get_current_state_string());
+		FreePool(label);
+		return;
+	}
+#endif
+
+	if (!can_erase_or_flash_partition(label)) {
+		fastboot_fail("Currently virtual a/b ota is in progress...");
+		FreePool(label);
+		return;
+	}
+
 	info(L"Flashing %s ...", label);
+	debug(L"dl.data = %x, dl.size = %u", dl.data, dl.size);
 
 	ret = flash(dl.data, dl.size, label);
 	FreePool(label);
@@ -839,6 +885,13 @@ static void cmd_erase(INTN argc, CHAR8 **argv)
 		fastboot_fail("Allocation error");
 		return;
 	}
+
+	if (!can_erase_or_flash_partition(label)) {
+		FreePool(label);
+		fastboot_fail("Currently virtual a/b ota is in progress...");
+		return;
+	}
+
 	info(L"Erasing %s ...", label);
 	ret = erase_by_label(label);
 	if (EFI_ERROR(ret)) {
@@ -943,6 +996,28 @@ static void cmd_reboot(__attribute__((__unused__)) INTN argc,
 static void cmd_reboot_bootloader(__attribute__((__unused__)) INTN argc,
 				  __attribute__((__unused__)) CHAR8 **argv)
 {
+	EFI_STATUS ret;
+	struct bootloader_message bcb;
+
+	debug(L"Rebooting to bootloader ...");
+	ret = read_bcb(MISC_LABEL, &bcb);
+	if (EFI_ERROR(ret)) {
+		error(L"Unable to read BCB");
+		goto out;
+	}
+
+	ret = strcpy_s(bcb.command, sizeof(bcb.command), "bootonce-bootloader");
+	if (EFI_ERROR(ret))
+		goto out;
+	/* We own the status field; clear it in case there is any stale data */
+	bcb.status[0] = '\0';
+
+	ret = write_bcb(MISC_LABEL, &bcb);
+	if (EFI_ERROR(ret)) {
+		error(L"Unable to update BCB contents!");
+		goto out;
+	}
+out:
 	fastboot_reboot(FASTBOOT, L"Rebooting to bootloader ...");
 }
 
@@ -1029,9 +1104,30 @@ struct fastboot_cmd *fastboot_get_root_cmd(const char *name)
 	return get_cmd(cmdlist, name);
 }
 
+/*
+ * An installer session only authorizes the commands that target the
+ * partitions it created itself; everything else keeps the regular device
+ * state policy.
+ */
+static BOOLEAN fastboot_installer_authorize(const char *name, INTN argc,
+					    CHAR8 **argv)
+{
+	if (!installer_guard_active() || argc < 2)
+		return FALSE;
+
+	if (strcmp((CHAR8 *)name, (CHAR8 *)"flash") &&
+	    strcmp((CHAR8 *)name, (CHAR8 *)"erase") &&
+	    strcmp((CHAR8 *)name, (CHAR8 *)"format"))
+		return FALSE;
+
+	return installer_guard_label_allowed_a(argv[1]);
+}
+
 void fastboot_run_cmd(cmdlist_t list, const char *name, INTN argc, CHAR8 **argv)
 {
 	struct fastboot_cmd *cmd;
+
+	debug(L"get command '%a'", name);
 
 	cmd = get_cmd(list, name);
 	if (!cmd) {
@@ -1040,7 +1136,8 @@ void fastboot_run_cmd(cmdlist_t list, const char *name, INTN argc, CHAR8 **argv)
 		return;
 	}
 
-	if (cmd->min_state > get_current_state()) {
+	if (cmd->min_state > get_current_state() &&
+	    !fastboot_installer_authorize(name, argc, argv)) {
 		fastboot_fail("command not allowed in %a state",
 			      get_current_state_string());
 		return;
@@ -1080,7 +1177,7 @@ static void cmd_download(INTN argc, CHAR8 **argv)
 		fastboot_fail("data too large");
 		return;
 	}
-	ui_print(L"Receiving %ld bytes ...", dl.size);
+	ui_print(L"Receiving 0x%llx bytes ...", dl.size);
 
 	len = efi_snprintf(response, sizeof(response), (CHAR8 *)"DATA%08x",
 			   dl.size);
@@ -1381,11 +1478,19 @@ EFI_STATUS fastboot_start(void **bootimage, void **efiimage, UINTN *imagesize,
 			  enum boot_target *target)
 {
 	EFI_STATUS ret;
-#if defined(IOC_USE_SLCAN) || defined(IOC_USE_CBC)
-	EFI_TIME now;
-	UINT64 expiration_time = 0;
-	UINT64 current_time;
-#endif
+	UINT32 state  = 1;
+	UINT64 tsc_total, tsc_end;
+	UINT64 timeout_sec  = 300;
+	UINT32 tsc_mhz;
+
+	tsc_mhz = get_tsc_mhz();
+	if (tsc_mhz == 0)
+		tsc_mhz = get_cpu_freq();
+	if (tsc_mhz == 0)
+		tsc_mhz = 2800;
+
+	tsc_total = timeout_sec * tsc_mhz * 1000000;
+	tsc_end = rdtsc() + tsc_total;
 
 	if (!bootimage || !efiimage || !imagesize || !target)
 		return EFI_INVALID_PARAMETER;
@@ -1421,28 +1526,24 @@ EFI_STATUS fastboot_start(void **bootimage, void **efiimage, UINTN *imagesize,
 		if (*target != UNKNOWN_TARGET)
 			break;
 #endif
-#if defined(IOC_USE_SLCAN) || defined(IOC_USE_CBC)
-		ret = uefi_call_wrapper(RT->GetTime, 2, &now, NULL);
-		if (EFI_ERROR(ret)) {
-			efi_perror(ret, L"Failed to get the current time");
-		}
-		else {
-			current_time = efi_time_to_ctime(&now);
-			if (current_time >= expiration_time) {
-				set_suppress_heart_beat_timeout(5);
-				expiration_time = TIMEOUT + current_time;
-			}
-		}
-#endif
-
 		/* Keeping this for:
 		 * - retro-compatibility with previous USB device mode
 		 *   protocol implementation;
 		 * - the installer needs to be scheduled; */
-		ret = transport_run();
+		ret = transport_run(&state);
 		if (EFI_ERROR(ret) && ret != EFI_TIMEOUT) {
 			efi_perror(ret, L"Error occurred during transport run");
 			goto exit;
+		}
+
+		if (state == 1) {
+			tsc_end = rdtsc() + tsc_total;
+		} else {
+			if (rdtsc() > tsc_end) {
+				debug(L"NO usb connected after 5 minutes, reboot to normal mode\n");
+				*target = NORMAL_BOOT;
+				break;
+			}
 		}
 
 		fastboot_run_command();

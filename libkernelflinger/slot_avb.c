@@ -198,21 +198,18 @@ static EFI_STATUS select_highest_priority_slot(void)
 	slot_metadata_t *slot;
 
 	cur_suffix = NULL;
-	for (;;) {
-		slot = highest_priority_slot();
-		if (!slot)
-			return EFI_NOT_FOUND;
+	slot = highest_priority_slot();
+	if (!slot)
+		return EFI_NOT_FOUND;
 
-		if (slot->tries_remaining == 0 &&
-		    slot->successful_boot == 0) {
-			ret = disable_slot(slot, TRUE);
-			if (EFI_ERROR(ret))
-				return ret;
-		}
-
-		cur_suffix = suffixes[slot - slots];
-		break;
+	if (slot->tries_remaining == 0 &&
+		slot->successful_boot == 0) {
+		ret = disable_slot(slot, TRUE);
+		if (EFI_ERROR(ret))
+			return ret;
 	}
+
+	cur_suffix = suffixes[slot - slots];
 
 	return EFI_SUCCESS;
 }
@@ -234,7 +231,7 @@ EFI_STATUS slot_init(void)
 
 	for (i = 0; i < MAX_NB_SLOT; i++) {
 		suffixes[i] = _suffixes + i * sizeof(SUFFIX_FMT);
-		efi_snprintf((CHAR8 *)suffixes[i], sizeof(suffixes[i]),
+		efi_snprintf((CHAR8 *)suffixes[i], sizeof(SUFFIX_FMT),
 			     (CHAR8 *)SUFFIX_FMT, SLOT_START_CHAR + i);
 	}
 
@@ -283,6 +280,7 @@ const CHAR16 *slot_label(const CHAR16 *base)
 {
 	const CHAR16 *label;
 	UINTN nb_slot;
+	char *suffix;
 
 	if (!use_slot())
 		return base;
@@ -298,10 +296,11 @@ const CHAR16 *slot_label(const CHAR16 *base)
 		return base;
 	}
 
-	if (!base || !slot_get_active())
-		return NULL;
+	suffix = (char *)slot_get_active();
+	if (!suffix)
+		suffix = suffixes[0];
 
-	label = label_with_suffix(base, slot_get_active());
+	label = label_with_suffix(base, suffix);
 
 	return label;
 }
@@ -320,8 +319,10 @@ const CHAR16 *slot_base(const CHAR16 *label)
 	if (label_len < SUFFIX_LEN)
 		return NULL;
 
-	str_to_stra((CHAR8 *)suffix, &label[label_len - SUFFIX_LEN],
-		    sizeof(suffix));
+	if (EFI_ERROR(str_to_stra((CHAR8 *)suffix, &label[label_len - SUFFIX_LEN],
+                   sizeof(suffix))))
+		return NULL;
+
 	if (!is_suffix(suffix))
 		return NULL;
 
@@ -346,7 +347,10 @@ const char *slot_get_active(void)
 		debug(L"slot_get_active direct return %a", cur_suffix);
 		return cur_suffix;
 	}
-	avb_ab_flow(&ab_ops, requested_partitions, AVB_SLOT_VERIFY_FLAGS_ALLOW_VERIFICATION_ERROR,\
+	AvbSlotVerifyFlags flags = device_is_locked()
+			? AVB_SLOT_VERIFY_FLAGS_NONE
+			: AVB_SLOT_VERIFY_FLAGS_ALLOW_VERIFICATION_ERROR;
+	avb_ab_flow(&ab_ops, requested_partitions, flags,
 			AVB_HASHTREE_ERROR_MODE_RESTART, &data);
 	if (!data)
 		return NULL;

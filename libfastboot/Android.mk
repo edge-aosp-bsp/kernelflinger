@@ -6,6 +6,7 @@ SHARED_CFLAGS := \
 	-DTARGET_BOOTLOADER_BOARD_NAME=\"$(TARGET_BOOTLOADER_BOARD_NAME)\"
 
 SHARED_C_INCLUDES := $(LOCAL_PATH)/../include \
+                     $(KERNELFLINGER_LOCAL_PATH)/libkernelflinger/fatfs/source \
                      $(KERNELFLINGER_LOCAL_PATH)/avb
 SHARED_STATIC_LIBRARIES := \
 	$(KERNELFLINGER_STATIC_LIBRARIES) \
@@ -15,9 +16,7 @@ SHARED_STATIC_LIBRARIES := \
 	libkernelflinger-$(TARGET_BUILD_VARIANT) \
 	libavb_kernelflinger-$(TARGET_BUILD_VARIANT)
 
-ifeq ($(TARGET_USE_TPM),true)
-    SHARED_STATIC_LIBRARIES += libedk2_tpm
-endif
+SHARED_STATIC_LIBRARIES += libedk2_tpm
 
 SHARED_SRC_FILES := \
 	fastboot.c \

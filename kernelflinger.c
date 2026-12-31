@@ -69,9 +69,18 @@
 #include "uefi_utils.h"
 #include "security_interface.h"
 #include "security_efi.h"
-#ifdef USE_TPM
 #include "tpm2_security.h"
+#include "ivshmem.h"
+
+BOOLEAN tee_tpm = false;
+
+#ifdef USE_TPM
+BOOLEAN andr_tpm = true;
+#else
+BOOLEAN andr_tpm = false;
 #endif
+
+BOOLEAN user_build = false;
 
 /* Ensure this is embedded in the EFI binary somewhere */
 static const CHAR16 __attribute__((used)) magic[] = L"### kernelflinger ###";
@@ -120,6 +129,8 @@ static const CHAR16 __attribute__((used)) magic[] = L"### kernelflinger ###";
  * reset to zero.
  */
 #define WATCHDOG_DELAY       (10 * 60)
+#define MAX_CMD_BUF 0x1000
+static CHAR8 cmd_buf[MAX_CMD_BUF];
 
 static EFI_HANDLE g_disk_device;
 static EFI_LOADED_IMAGE *g_loaded_image;
@@ -254,6 +265,12 @@ static enum boot_target check_bcb(CHAR16 **target_path, BOOLEAN *oneshot)
 	if (target[0] == L'\\') {
 		UINTN len;
 
+		if (device_is_locked()) {
+			error(L"BCB file boot not allowed on locked device");
+			t = NORMAL_BOOT;
+			goto out;
+		}
+
 		if (!file_exists(g_disk_device, target)) {
 			error(L"Specified BCB file '%s' doesn't exist",
 					target);
@@ -355,7 +372,7 @@ static enum boot_target check_watchdog(VOID)
 {
 	EFI_STATUS ret;
 	UINT8 counter;
-	EFI_TIME time_ref, now;
+	EFI_TIME time_ref =  {0}, now = {0};
 
 	if (!get_crash_event_menu())
 		return NORMAL_BOOT;
@@ -430,6 +447,7 @@ error:
 	return NORMAL_BOOT;
 }
 
+#ifndef USE_SBL
 static enum boot_target check_command_line(VOID)
 {
 	UINTN argc, pos;
@@ -488,6 +506,307 @@ out:
 	FreePool(options);
 	return bt;
 }
+
+#else
+/*
+ *  Boot mode field definitions.
+ */
+static union bootMode
+{
+	UINT16 _bits;
+	struct {
+		UINT16 target           : 5; /* [4:0] */
+		UINT16 do_mrc_training  : 1; /* [5] */
+		UINT16 do_save_mrc_data : 1; /* [6] */
+		UINT16 do_flash_update  : 1; /* [7] */
+		UINT16 silent           : 1; /* [8] */
+		UINT16 _reserved        : 1; /* [9] */
+		UINT16 action           : 2; /* [11:10] 0:boot,1:CLI,2:halt,3:reset */
+		UINT16 dipsw            : 4; /* [15:12] */
+	};
+} bootMode;
+
+static enum boot_target check_command_line()
+{
+	EFI_STATUS ret;
+	enum boot_target target = NORMAL_BOOT;
+	static EFI_LOADED_IMAGE *limg;
+	UINTN argc, i, j;
+	CHAR16 **argv;
+	CHAR16 *options;
+	UINTN cmd_len = 0;
+	CHAR8 arg8[256] = "";
+	UINTN arglen;
+
+	enum CmdType
+	{
+		RESET,
+		BOOT_TARGET,
+		BOOT,
+		SECUREBOOT,
+		BOOTVERSION,
+		SERIALNO,
+		FIRMWARE_BOOTTIME,
+		BOOTREASON,
+		FIRMWARE_STATUS,
+		OPTEE,
+		TPM,
+		USERBLD
+	};
+
+	struct Cmdline
+	{
+		CHAR8 *name;
+		UINTN length;
+		enum CmdType type;
+	};
+
+	struct Cmdline CmdlineArray[] = {
+		{
+			(CHAR8 *)"reset=",
+			strlen((CHAR8 *)"reset="),
+			RESET
+		},
+		{
+			(CHAR8 *)"boot_target=",
+			strlen((CHAR8 *)"boot_target="),
+			BOOT_TARGET
+		},
+		{
+			(CHAR8 *)"fw.boot=",
+			strlen((CHAR8 *)"fw.boot="),
+			BOOT
+		},
+		{
+			(CHAR8 *)"SecureBoot=",
+			strlen((CHAR8 *)"SecureBoot="),
+			SECUREBOOT
+		},
+		{
+			(CHAR8 *)"androidboot.bootloader=",
+			strlen((CHAR8 *)"androidboot.bootloader="),
+			BOOTVERSION
+		},
+		{
+			(CHAR8 *)"androidboot.bootreason=",
+			strlen((CHAR8 *)"androidboot.bootreason="),
+			BOOTREASON
+		},
+		{
+			(CHAR8 *)"androidboot.serialno=",
+			strlen((CHAR8 *)"androidboot.serialno="),
+			SERIALNO
+		},
+		{
+			(CHAR8 *)"fw_boottsc=",
+			strlen("fw_boottsc="),
+			FIRMWARE_BOOTTIME
+		},
+		{
+			(CHAR8 *)"fw.status=",
+			strlen((CHAR8 *)"fw.status="),
+			FIRMWARE_STATUS
+		},
+		{
+			(CHAR8 *)"tee=",
+			strlen((CHAR8 *)"tee="),
+			OPTEE
+		},
+		{
+			(CHAR8 *)"tpm=",
+			strlen((CHAR8 *)"tpm="),
+			TPM
+		},
+		{
+			(CHAR8 *)"userbuild=",
+			strlen((CHAR8 *)"userbuild="),
+			USERBLD
+		},
+
+	};
+
+	CHAR8 *nptr = NULL;
+	ret = uefi_call_wrapper(BS->OpenProtocol, 6, g_parent_image,
+				&LoadedImageProtocol, (VOID **)&limg,
+				g_parent_image, NULL, EFI_OPEN_PROTOCOL_GET_PROTOCOL);
+	if (EFI_ERROR(ret)) {
+		efi_perror(ret, L"Failed to open LoadedImageProtocol");
+		return FASTBOOT;
+	}
+
+	ret = get_argv(limg, &argc, &argv, &options);
+	if (EFI_ERROR(ret))
+		return FASTBOOT;
+
+	cmd_buf[0] = 0;
+
+	for (i = 0; i < argc; i++) {
+		debug(L" cmd %02d: %s", i, argv[i]);
+		arglen = StrLen(argv[i]);
+
+		if (arglen > (int)sizeof(arg8) - 2)
+			arglen = sizeof(arg8) - 2;
+		debug(L" cmd %02d length: %d", i, arglen);
+
+		ret = str_to_stra((CHAR8 *)arg8, argv[i], arglen + 1);
+		if (EFI_ERROR(ret)) {
+			efi_perror(ret, L"Non-ascii characters in command line");
+			FreePool(argv);
+			FreePool(options);
+			return FASTBOOT;
+		}
+
+		if (cmd_len + arglen + 1 < MAX_CMD_BUF) {
+			for (j = 0; j < sizeof(CmdlineArray)/sizeof(CmdlineArray[0]); j++) {
+				if((arglen >= CmdlineArray[j].length) && !strncmp(arg8, CmdlineArray[j].name, CmdlineArray[j].length))
+					break;
+			}
+
+			if (j < sizeof(CmdlineArray)/sizeof(CmdlineArray[0])) {
+				switch(CmdlineArray[j].type) {
+				/* Parse "reset=xxx" */
+				case RESET:
+					set_reboot_reason(argv[i] + CmdlineArray[j].length);
+					continue;
+
+				/* Parse "fw.boot_target=xxxx" */
+				case BOOT_TARGET:
+					nptr = (CHAR8 *)(arg8 + CmdlineArray[j].length);
+					/* Only handle CRASHMODE case, other mode should be decided by "fw.boot". */
+					if (!strcmp(nptr, (CHAR8 *)"CRASHMODE")) {
+						target = CRASHMODE;
+						goto out;
+					}
+					continue;
+
+				/* Parse "fw.boot=xx" */
+				case BOOT:
+					nptr = (CHAR8 *)(arg8 + CmdlineArray[j].length);
+					bootMode._bits = (UINT16)strtoul((char *)nptr, 0, 16);
+					target = bootMode.target;
+					break;
+
+				/* Parse "SecureBoot=x" */
+				case SECUREBOOT: {
+					UINT8 val;
+					nptr = (CHAR8 *)(arg8 + CmdlineArray[j].length);
+					val = (UINT8)strtoul((char *)nptr, 0, 10);
+					ret = set_platform_secure_boot(val);
+					if (EFI_ERROR(ret))
+						efi_perror(ret, L"Failed to set secure boot");
+					break;
+				}
+
+				/* Parse "fw.status=x" */
+				case FIRMWARE_STATUS: {
+					union
+					{
+						struct
+						{
+							UINT32 secure_boot:1;
+							UINT32 measured_boot:1;
+							UINT32 dci_debug_npk:1;
+							UINT32 eom:1;
+						}bit;
+						UINT32 val;
+					} sbl_status;
+
+					nptr = (CHAR8 *)(arg8 + CmdlineArray[j].length);
+					sbl_status.val = (UINT32)strtoul((char *)nptr, 0, 16);
+					ret = set_platform_secure_boot(sbl_status.bit.secure_boot);
+					if (EFI_ERROR(ret))
+						efi_perror(ret, L"Failed to set secure boot");
+					break;
+				}
+
+				/* Parse "fw_boottsc=xxxxx" */
+				case FIRMWARE_BOOTTIME: {
+					UINT64 VALUE;
+					UINT32 cpu_khz;
+					nptr = (CHAR8 *)(arg8 + CmdlineArray[j].length);
+					VALUE = (UINT64)strtoull((char *)nptr, 0, 10);
+					cpu_khz = get_cpu_freq() * 1000;
+					//EFI_ENTER_POINT boot time is recorded in ms
+					set_efi_enter_point(VALUE /cpu_khz);
+					continue;
+				}
+
+				/* Parse "android.bootloader=xxxxx" */
+				case BOOTVERSION:
+					continue;
+
+				/* Parse "android.serialno=xxxxx " */
+				case SERIALNO:
+					continue;
+
+				/* Parse "androidboot.bootreason=xxxxx " */
+				case BOOTREASON:
+					continue;
+				case OPTEE: {
+					UINT8 val;
+					nptr = (CHAR8 *)(arg8 + CmdlineArray[j].length);
+					val = (UINT8)strtoul((char *)nptr, 0, 10);
+
+					debug(L"optee TPM = %u\n", val);
+					if (val)
+						tee_tpm = true;
+					else
+						tee_tpm = false;
+					continue;
+				}
+				case TPM: {
+					UINT8 val;
+					nptr = (CHAR8 *)(arg8 + CmdlineArray[j].length);
+					val = (UINT8)strtoul((char *)nptr, 0, 10);
+					debug(L"Android TPM = %u\n", val);
+					if (val)
+						andr_tpm = true;
+					else
+						andr_tpm = false;
+					continue;
+				}
+				case USERBLD: {
+					UINT8 val;
+					nptr = (CHAR8 *)(arg8 + CmdlineArray[j].length);
+					val = (UINT8)strtoul((char *)nptr, 0, 10);
+					debug(L"Android user = %u\n", val);
+					if (val)
+						user_build = true;
+					else
+						user_build = false;
+					continue;
+				}
+
+				default:
+					continue;
+				}
+			}
+
+			if (cmd_buf[0] != 0) {
+				ret = strncpy_s((CHAR8 *)(cmd_buf + cmd_len), MAX_CMD_BUF - cmd_len, (const CHAR8 *)" ", 1);
+				if (EFI_ERROR(ret)) {
+					target = FASTBOOT;
+					goto out;
+				}
+				cmd_len++;
+			}
+
+			ret = strncpy_s((CHAR8 *)(cmd_buf + cmd_len), MAX_CMD_BUF - cmd_len, (const CHAR8 *)arg8, arglen);
+			if (EFI_ERROR(ret)) {
+					target = FASTBOOT;
+					goto out;
+			}
+			cmd_len += arglen;
+		}
+	}
+
+out:
+	debug(L"boot target: %d", target);
+	FreePool(argv);
+	FreePool(options);
+	return target;
+}
+#endif
 
 static enum boot_target check_battery_inserted(void)
 {
@@ -591,10 +910,12 @@ static enum boot_target choose_boot_target(CHAR16 **target_path, BOOLEAN *onesho
 	if (ret != NORMAL_BOOT)
 		goto out;
 
+#ifndef USE_SBL
 	debug(L"Bootlogic: Check battery insertion...");
 	ret = check_battery_inserted();
 	if (ret != NORMAL_BOOT)
 		goto out;
+#endif
 
 	debug(L"Bootlogic: Check BCB...");
 	ret = check_bcb(target_path, oneshot);
@@ -618,6 +939,7 @@ static enum boot_target choose_boot_target(CHAR16 **target_path, BOOLEAN *onesho
 	if (ret != DNX && ret != NORMAL_BOOT)
 		goto out;
 
+#ifndef USE_SBL
 	debug(L"Bootlogic: Check battery level...");
 	ret = check_battery();
 
@@ -633,6 +955,7 @@ static enum boot_target choose_boot_target(CHAR16 **target_path, BOOLEAN *onesho
 
 	debug(L"Bootlogic: Check charger insertion...");
 	ret = check_charge_mode();
+#endif
 
 out:
 	debug(L"Bootlogic: selected '%s'",  boot_target_description(ret));
@@ -800,11 +1123,11 @@ static EFI_STATUS avb_load_verify_boot_image(
 }
 
 
-/* Use AVB load and verify vendor_boot image into RAM.
+/* Use AVB load and verify image into RAM.
  *
  * boot_target  - Boot image to load. Values supported are NORMAL_BOOT, RECOVERY,
  *                and ESP_BOOTIMAGE (for 'fastboot boot')
- * bootimage    - Returned allocated pointer value for the loaded vendor_boot image.
+ * bootimage    - Returned allocated pointer value for the loaded image.
  *
  * Return values:
  * EFI_INVALID_PARAMETER - Unsupported boot target type, key is not well-formed,
@@ -812,32 +1135,35 @@ static EFI_STATUS avb_load_verify_boot_image(
  * EFI_ACCESS_DENIED     - Validation failed against OEM or embedded certificate,
  *                         boot image still usable
  */
-static EFI_STATUS avb_load_verify_vendor_boot_image(
+static EFI_STATUS avb_load_verify_image(
+		IN const char *label,
 		IN enum boot_target boot_target,
 		OUT VOID **bootimage)
 {
 	EFI_STATUS ret;
 	UINT8 boot_state;
 	AvbSlotVerifyData *slot_data;
+	CHAR16 *label16;
 
 	switch (boot_target) {
 	case NORMAL_BOOT:
 	case CHARGER:
 	case RECOVERY:
-		ret = android_image_load_partition_avb_ab("vendor_boot", bootimage, &boot_state, &slot_data);
+		ret = android_image_load_partition_avb_ab(label, bootimage, &boot_state, &slot_data);
 		break;
 	default:
 		*bootimage = NULL;
 		return EFI_INVALID_PARAMETER;
 	}
 
-	if (!EFI_ERROR(ret))
-		debug(L"vendor_boot image loaded");
+	if (EFI_ERROR(ret)) {
+		label16  = stra_to_str(label);
+		debug(L"%s image loaded failed", label16);
+		FreePool(label16);
+	}
 
 	return ret;
 }
-
-
 
 #define OEMVARS_MAGIC           "#OEMVARS\n"
 #define OEMVARS_MAGIC_SZ        9
@@ -886,7 +1212,7 @@ static EFI_STATUS set_image_oemvars(VOID *bootimage)
 	return set_image_oemvars_nocheck(bootimage, NULL);
 }
 
-static EFI_STATUS load_image(VOID *bootimage, VOID *vendorbootimage, UINT8 boot_state,
+static EFI_STATUS load_image(VOID *bootimage, VOID *initbootimage, VOID *vendorbootimage, UINT8 boot_state,
 				enum boot_target boot_target,
 				VBDATA *vb_data
 				)
@@ -914,6 +1240,14 @@ static EFI_STATUS load_image(VOID *bootimage, VOID *vendorbootimage, UINT8 boot_
 	if (EFI_ERROR(ret))
 		efi_perror(ret, L"Failed to set os secure boot");
 #endif
+
+	if (tee_tpm && is_bootimg_target(boot_target)) {
+		ret = ivsh_send_rot_data(bootimage, boot_state, vb_data);
+		if (EFI_ERROR(ret)) {
+			debug(L"Unable to send the root of trust data to optee");
+			die();
+		}
+	}
 
 	/* install acpi tables before starting trusty */
 	ret = setup_acpi_table(bootimage, boot_target);
@@ -946,6 +1280,12 @@ static EFI_STATUS load_image(VOID *bootimage, VOID *vendorbootimage, UINT8 boot_
 			die();
 		}
 
+		ret = update_attestation_ids(vendorbootimage);
+		if (EFI_ERROR(ret)) {
+			efi_perror(ret, L"Unable to get the attestation ids for trusty");
+			die();
+		}
+
 		set_boottime_stamp(TM_LOAD_TOS_DONE);
 		ret = start_trusty(tosimage);
 		if (EFI_ERROR(ret)) {
@@ -956,17 +1296,18 @@ static EFI_STATUS load_image(VOID *bootimage, VOID *vendorbootimage, UINT8 boot_
 	}
 #endif
 
-#ifdef USE_TPM
 	// Make sure the TPM2 is ended
-	tpm2_end();
-#endif
+	if (tee_tpm)
+		tee_tpm2_end();
+	else if (andr_tpm)
+		tpm2_end();
 
 	debug(L"chainloading boot image, boot state is %s",
 			boot_state_to_string(boot_state));
-	ret = android_image_start_buffer(g_parent_image, bootimage, vendorbootimage,
+	ret = android_image_start_buffer(g_parent_image, bootimage, initbootimage, vendorbootimage,
 					boot_target, boot_state, NULL,
 					vb_data,
-					NULL);
+					cmd_buf);
 	if (EFI_ERROR(ret))
 		efi_perror(ret, L"Couldn't load Boot image");
 
@@ -1033,7 +1374,10 @@ static VOID enter_fastboot_mode(UINT8 boot_state)
 			&boot_state, FALSE, TRUE);
 	set_oemvars_update(TRUE);
 	//stop bootloader seed protocol when entering fastboot mode
+#ifndef USE_SBL
+	//WA, to remove
 	stop_bls_proto();
+#endif
 	for (;;) {
 		target = UNKNOWN_TARGET;
 
@@ -1058,7 +1402,7 @@ static VOID enter_fastboot_mode(UINT8 boot_state)
                                 if (EFI_ERROR(ret))
                                         efi_perror(ret, L"Fastboot mode fail to load slot data");
 				set_image_oemvars_nocheck(bootimage, NULL);
-				load_image(bootimage, NULL, BOOT_STATE_ORANGE, NORMAL_BOOT, slot_data);
+				load_image(bootimage, NULL, NULL, BOOT_STATE_ORANGE, NORMAL_BOOT, slot_data);
 			}
 			FreePool(bootimage);
 			bootimage = NULL;
@@ -1103,9 +1447,12 @@ static VOID enter_fastboot_mode(UINT8 boot_state)
 
 	die();
 }
+
 static void bootloader_recover_mode(UINT8 boot_state)
 {
 	enum boot_target target;
+
+	(VOID)boot_state;
 
 	if (is_running_on_kvm()) {
 		/*
@@ -1130,11 +1477,16 @@ static void bootloader_recover_mode(UINT8 boot_state)
 	die();
 }
 
-static VOID boot_error(enum ux_error_code error_code, UINT8 boot_state,
-			UINT8 *hash, UINTN hash_size)
+static VOID boot_error(enum ux_error_code error_code , UINT8 boot_state,
+			UINT8 *hash , UINTN hash_size )
 {
 	BOOLEAN power_off = FALSE;
 	enum boot_target bt;
+
+	(VOID)error_code;
+	(VOID)boot_state;
+	(VOID)hash;
+	(VOID)hash_size;
 
 	if (boot_state > min_boot_state()) {
 		power_off = TRUE;
@@ -1171,12 +1523,18 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *sys_table)
 	CHAR16 *target_path = NULL;
 	VOID *vendorbootimage = NULL;
 	VOID *bootimage = NULL;
+	VOID *initbootimage = NULL;
 	BOOLEAN oneshot = FALSE;
 	BOOLEAN lock_prompted = FALSE;
+#ifndef USE_SBL
 	BOOLEAN need_lock;
+#endif
 	enum boot_target boot_target = NORMAL_BOOT;
 	UINT8 boot_state = BOOT_STATE_GREEN;
 	VBDATA *vb_data = NULL;
+#ifdef __CRASH_DUMP
+	EFI_GUID dump_partition =  { 0xCAB9B00C, 0xCC1B, 0x4C0F, {0xB9, 0x32, 0x82, 0x92, 0x0D, 0xA5, 0x22, 0x51} };
+#endif
 
 	set_boottime_stamp(TM_EFI_MAIN);
 	/* gnu-efi initialization */
@@ -1186,7 +1544,7 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *sys_table)
 	ux_display_vendor_splash();
 #endif
 
-	debug(KERNELFLINGER_VERSION);
+	info(KERNELFLINGER_VERSION);
 
 	/* populate globals */
 	g_parent_image = image;
@@ -1220,24 +1578,6 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *sys_table)
 	uefi_check_upgrade(g_loaded_image, BOOTLOADER_LABEL, KFUPDATE_FILE,
 			BOOTLOADER_FILE, BOOTLOADER_FILE_BAK, KFSELF_FILE, KFBACKUP_FILE);
 
-	need_lock = device_need_locked();
-
-#ifdef USE_TPM
-	if (!is_live_boot()) {
-		ret = tpm2_init();
-		if (EFI_ERROR(ret) && ret != EFI_NOT_FOUND) {
-			efi_perror(ret, L"Failed to init TPM, enter fastboot mode");
-			boot_target = FASTBOOT;
-		}
-	}
-#endif
-
-	/* For civ, flash images to disk is not MUST. So set device to LOCKED
-	 * state by default on the first boot.
-	*/
-	if (need_lock)
-		set_current_state(LOCKED);
-
 	ret = set_device_security_info(NULL);
 	if (EFI_ERROR(ret)) {
 		efi_perror(ret, L"Failed to init security info, enter fastboot mode");
@@ -1249,6 +1589,17 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *sys_table)
 		efi_perror(ret, L"Slot management initialization failed");
 		return ret;
 	}
+
+	/* The code is only availble for fb4sbl.elf image which is used
+	 * as ELK file in non efi boot. It will force bootloader enter
+	 * into fastboot mode.
+	 */
+#ifdef __CRASH_DUMP
+	debug(L"To dump RAM to partition");
+	crashdump_to_partition(&dump_partition);
+
+	reboot_to_target(NORMAL_BOOT, EfiResetCold);
+#endif
 
 	/* No UX prompts before this point, do not want to interfere
 	 * with magic key detection
@@ -1267,6 +1618,42 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *sys_table)
 		reboot_to_target(FASTBOOT, EfiResetCold);
 #endif
 	}
+
+	if (tee_tpm) {
+		debug(L"tee tpm enable, ivshmem_init#############");
+		ret = ivshmem_init();
+		if (EFI_ERROR(ret) && ret != EFI_NOT_FOUND) {
+			efi_perror(ret, L"Failed to init ivshmem, enter fastboot mode");
+			boot_target = FASTBOOT;
+		}
+	}
+
+	if (!is_live_boot() && (tee_tpm || andr_tpm)) {
+		if (tee_tpm)
+			ret = tee_tpm2_init();
+		else if (andr_tpm)
+			ret = tpm2_init();
+		if (EFI_ERROR(ret) && ret != EFI_NOT_FOUND) {
+			efi_perror(ret, L"Failed to init TPM, enter fastboot mode");
+			boot_target = FASTBOOT;
+		}
+	}
+
+#ifndef USE_SBL
+	need_lock = device_need_locked();
+
+#ifndef USER
+	/* WA patch to set device as unlocked by default for userdebug build
+	 */
+	set_current_state(UNLOCKED);
+#else
+	/* For civ, flash images to disk is not MUST. So set device to LOCKED
+	 * state by default on the first boot.
+	*/
+	if (need_lock)
+		set_current_state(LOCKED);
+#endif
+#endif
 
 	if (boot_target == POWER_OFF)
 		halt_system();
@@ -1317,6 +1704,9 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *sys_table)
 	boot_state = BOOT_STATE_RED;
 #endif
 
+#ifdef __FORCE_FASTBOOT
+	enter_fastboot_mode(boot_state);
+#endif
 	/* EFI binaries are validated by the BIOS */
 	if (boot_target == ESP_EFI_BINARY) {
 		debug(L"entering EFI binary");
@@ -1351,7 +1741,8 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *sys_table)
 	/* AVB check */
 	disable_slot_if_efi_loaded_slot_failed();
 	ret = avb_load_verify_boot_image(boot_target, target_path, &bootimage, oneshot, &boot_state, &vb_data);
-	avb_load_verify_vendor_boot_image(boot_target, &vendorbootimage);
+	avb_load_verify_image("vendor_boot", boot_target, &vendorbootimage);
+	avb_load_verify_image("init_boot", boot_target, &initbootimage);
 
 	set_boottime_stamp(TM_VERIFY_BOOT_DONE);
 
@@ -1381,7 +1772,7 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE *sys_table)
 		break;
 	}
 
-	ret = load_image(bootimage, vendorbootimage, boot_state, boot_target,
+	ret = load_image(bootimage, initbootimage, vendorbootimage, boot_state, boot_target,
 			vb_data
 			);
 	if (EFI_ERROR(ret))

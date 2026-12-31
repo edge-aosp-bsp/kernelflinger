@@ -38,7 +38,7 @@
 #include <fastboot.h>
 #include <android.h>
 #include <slot.h>
-
+#include "fastboot.h"
 #include "uefi_utils.h"
 #include "gpt.h"
 #include "gpt_bin.h"
@@ -49,6 +49,7 @@
 #include "vars.h"
 #include "bootloader.h"
 #include "authenticated_action.h"
+#include "pae.h"
 #if defined(IOC_USE_SLCAN) || defined(IOC_USE_CBC)
 #include "ioc_uart_protocol.h"
 #endif
@@ -56,11 +57,19 @@
 #include "aes_gcm.h"
 #include "keybox_provision.h"
 #endif
+#include "fatfs.h"
+#include "embedded_controller.h"
+extern uint64_t vm_offset;
 static struct gpt_partition_interface gparti;
+static struct gpt_partition_interface vm_gparti;
+static struct gpt_partition_interface *p_gparti = &gparti;
 static UINT64 cur_offset;
+static BOOLEAN userdata_erased = FALSE;
+static BOOLEAN share_data_erased = FALSE;
+BOOLEAN new_install_device = FALSE;
 
-#define part_start (gparti.part.starting_lba * gparti.bio->Media->BlockSize)
-#define part_end ((gparti.part.ending_lba + 1) * gparti.bio->Media->BlockSize)
+#define part_start (p_gparti->part.starting_lba * p_gparti->bio->Media->BlockSize)
+#define part_end ((p_gparti->part.ending_lba + 1) * p_gparti->bio->Media->BlockSize)
 
 #define is_inside_partition(off, sz) \
 		(off >= part_start && off + sz <= part_end)
@@ -80,7 +89,7 @@ EFI_STATUS flash_write(VOID *data, UINTN size)
 {
 	EFI_STATUS ret;
 
-	if (!gparti.bio)
+	if (!p_gparti->bio)
 		return EFI_INVALID_PARAMETER;
 
 	if (!is_inside_partition(cur_offset, size)) {
@@ -88,14 +97,23 @@ EFI_STATUS flash_write(VOID *data, UINTN size)
 				part_start, part_end, cur_offset, cur_offset + size);
 		return EFI_INVALID_PARAMETER;
 	}
-	ret = uefi_call_wrapper(gparti.dio->WriteDisk, 5, gparti.dio, gparti.bio->Media->MediaId, cur_offset, size, data);
+
+	/* An installer session restricts every write to the ranges it
+	   explicitly authorized on the disk it bound. */
+	ret = installer_guard_check_io(p_gparti->handle, p_gparti->bio,
+				       vm_offset + cur_offset, size);
+	if (EFI_ERROR(ret))
+		return ret;
+	ret = uefi_call_wrapper(p_gparti->dio->WriteDisk, 5, p_gparti->dio, p_gparti->bio->Media->MediaId, vm_offset + cur_offset, size, data);
 	if (EFI_ERROR(ret)) {
 		efi_perror(ret, L"Failed to write bytes");
 		return ret;
 	}
 
 	cur_offset += size;
-	return EFI_SUCCESS;
+	ret = uefi_call_wrapper(gparti.bio->FlushBlocks, 1, gparti.bio);
+
+	return ret;
 }
 
 EFI_STATUS flash_fill(UINT32 pattern, UINTN size)
@@ -105,11 +123,11 @@ EFI_STATUS flash_fill(UINT32 pattern, UINTN size)
 	VOID *buf;
 	UINTN i, buf_size, write_size;
 
-	if (!gparti.bio || !size || size % gparti.bio->Media->BlockSize)
+	if (!p_gparti->bio || !size || size % p_gparti->bio->Media->BlockSize)
 		return EFI_INVALID_PARAMETER;
 
-	buf_size = min(gparti.bio->Media->BlockSize * N_BLOCK, size);
-	ret = alloc_aligned(&buf, (VOID **)&aligned_buf, buf_size, gparti.bio->Media->IoAlign);
+	buf_size = min(p_gparti->bio->Media->BlockSize * N_BLOCK, size);
+	ret = alloc_aligned(&buf, (VOID **)&aligned_buf, buf_size, p_gparti->bio->Media->IoAlign);
 	if (EFI_ERROR(ret)) {
 		efi_perror(ret, L"Unable to allocate the pattern buf");
 		return ret;
@@ -129,6 +147,7 @@ out:
 	FreePool(buf);
 	return ret;
 }
+
 
 static EFI_STATUS flash_into_esp(VOID *data, UINTN size, CHAR16 *label)
 {
@@ -183,7 +202,7 @@ static EFI_STATUS _flash_gpt(VOID *data, UINTN size, logical_unit_t log_unit)
 		return gpt_create((struct gpt_header *)data, size, 0, 0, NULL, log_unit);
 
  	gb_hdr = data;
- 	gb_part = (struct gpt_bin_part *)&gb_hdr[1];
+	gb_part = (struct gpt_bin_part *)&gb_hdr[1]; //skip gpt_bin_header, so this is the first partition
 	if (size >= sizeof(*gb_hdr) &&
 	    gb_hdr->magic == GPT_BIN_MAGIC &&
 	    size == sizeof(*gb_hdr) + (gb_hdr->npart * sizeof(*gb_part)))
@@ -207,6 +226,11 @@ static EFI_STATUS flash_gpt_gpp1(VOID *data, UINTN size)
 	return _flash_gpt(data, size, LOGICAL_UNIT_FACTORY);
 }
 
+static EFI_STATUS flash_ec(VOID *data, UINTN size)
+{
+	return update_ec(data, size);
+}
+
 #ifndef USER
 static EFI_STATUS flash_efirun(VOID *data, UINTN size)
 {
@@ -227,8 +251,13 @@ static EFI_STATUS flash_mbr(VOID *data, UINTN size)
 		return ret;
 	}
 
-	ret = uefi_call_wrapper(gparti.dio->WriteDisk, 5, gparti.dio,
-				gparti.bio->Media->MediaId, 0, size, data);
+	ret = installer_guard_check_io(p_gparti->handle, p_gparti->bio,
+				       vm_offset + 0, size);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	ret = uefi_call_wrapper(p_gparti->dio->WriteDisk, 5, p_gparti->dio,
+				p_gparti->bio->Media->MediaId, vm_offset + 0, size, data);
 	if (EFI_ERROR(ret))
 		efi_perror(ret, L"Failed to flash MBR");
 
@@ -284,8 +313,8 @@ static EFI_STATUS flash_new_bootimage(VOID *kernel, UINTN kernel_size,
 		error(L"Unable to get information on the boot partition");
 		return ret;
 	}
-	partlen = (gparti.part.ending_lba + 1 - gparti.part.starting_lba)
-		* gparti.bio->Media->BlockSize;
+	partlen = (p_gparti->part.ending_lba + 1 - p_gparti->part.starting_lba)
+		* p_gparti->bio->Media->BlockSize;
 
 	bootimage = AllocatePool(sizeof(*bootimage));
 	if (!bootimage) {
@@ -293,9 +322,9 @@ static EFI_STATUS flash_new_bootimage(VOID *kernel, UINTN kernel_size,
 		return EFI_OUT_OF_RESOURCES;
 	}
 
-	ret = uefi_call_wrapper(gparti.dio->ReadDisk, 5, gparti.dio,
-				gparti.bio->Media->MediaId,
-				gparti.part.starting_lba * gparti.bio->Media->BlockSize,
+	ret = uefi_call_wrapper(p_gparti->dio->ReadDisk, 5, p_gparti->dio,
+				p_gparti->bio->Media->MediaId,
+				vm_offset + p_gparti->part.starting_lba * p_gparti->bio->Media->BlockSize,
 				sizeof(*bootimage), bootimage);
 	if (EFI_ERROR(ret)) {
 		efi_perror(ret, L"Failed to load the current bootimage");
@@ -321,9 +350,9 @@ static EFI_STATUS flash_new_bootimage(VOID *kernel, UINTN kernel_size,
 		return EFI_OUT_OF_RESOURCES;
 	}
 
-	ret = uefi_call_wrapper(gparti.dio->ReadDisk, 5, gparti.dio,
-				gparti.bio->Media->MediaId,
-				gparti.part.starting_lba * gparti.bio->Media->BlockSize,
+	ret = uefi_call_wrapper(p_gparti->dio->ReadDisk, 5, p_gparti->dio,
+				p_gparti->bio->Media->MediaId,
+				vm_offset + p_gparti->part.starting_lba * p_gparti->bio->Media->BlockSize,
 				bootimage_size(bootimage), bootimage);
 	if (EFI_ERROR(ret)) {
 		efi_perror(ret, L"Failed to load the current bootimage");
@@ -409,7 +438,7 @@ static EFI_STATUS flash_new_bootimage(VOID *kernel, UINTN kernel_size,
 	}
 
 	/* Flash new the bootimage. */
-	cur_offset = gparti.part.starting_lba * gparti.bio->Media->BlockSize;
+	cur_offset = p_gparti->part.starting_lba * p_gparti->bio->Media->BlockSize;
 	ret = flash_write(new_bootimage, new_size);
 
 out1:
@@ -438,13 +467,14 @@ EFI_STATUS flash_partition(VOID *data, UINTN size, CHAR16 *label)
 	EFI_STATUS ret;
 	UINTN i;
 
-	ret = gpt_get_partition_by_label(label, &gparti, LOGICAL_UNIT_USER);
+	debug(L"flash partition label = %s\n", label);
+	ret = gpt_get_partition_by_label(label, p_gparti, LOGICAL_UNIT_USER);
 	if (EFI_ERROR(ret)) {
 		efi_perror(ret, L"Failed to get partition %s", label);
 		return ret;
 	}
 
-	cur_offset = gparti.part.starting_lba * gparti.bio->Media->BlockSize;
+	cur_offset = p_gparti->part.starting_lba * p_gparti->bio->Media->BlockSize;
 
 	if (is_sparse_image(data, size))
 		ret = flash_sparse(data, size);
@@ -454,7 +484,7 @@ EFI_STATUS flash_partition(VOID *data, UINTN size, CHAR16 *label)
 	if (EFI_ERROR(ret))
 		return ret;
 
-	if (!CompareGuid(&gparti.part.type, &EfiPartTypeSystemPartitionGuid)) {
+	if (!CompareGuid(&p_gparti->part.type, &EfiPartTypeSystemPartitionGuid)) {
 		ret = gpt_refresh();
 		if (EFI_ERROR(ret))
 			return ret;
@@ -473,6 +503,7 @@ static struct label_exception {
 } LABEL_EXCEPTIONS[] = {
 	{ L"gpt", flash_gpt },
 	{ L"gpt-gpp1", flash_gpt_gpp1 },
+	{ L"ec", flash_ec },
 #ifndef USER
 	{ L"efirun", flash_efirun },
 	{ L"mbr", flash_mbr },
@@ -481,11 +512,9 @@ static struct label_exception {
 	{ L"ifwi", flash_ifwi },
 	{ L"oemvars", flash_oemvars },
 	{ L"kernel", flash_kernel },
+	{ L"fwupdate", flash_fwupdate},
 	{ L"ramdisk", flash_ramdisk },
 	{ ESP_LABEL, flash_esp },
-	{ BOOTLOADER_LABEL, flash_bootloader },
-	{ BOOTLOADER_A_LABEL, flash_bootloader_a },
-	{ BOOTLOADER_B_LABEL, flash_bootloader_b },
 #if defined(IOC_USE_SLCAN) || defined(IOC_USE_CBC)
 	{ L"ioc", flash_ioc },
 #endif
@@ -497,6 +526,7 @@ static struct label_exception {
 EFI_STATUS flash(VOID *data, UINTN size, CHAR16 *label)
 {
 	UINTN i;
+	CHAR16 *full_label;
 
 #ifndef USER
 	/* special case for writing inside esp partition */
@@ -504,12 +534,20 @@ EFI_STATUS flash(VOID *data, UINTN size, CHAR16 *label)
 	if (!StrnCmp(esp, label, StrLen(esp)))
 		return flash_into_esp(data, size, &label[ARRAY_SIZE(esp) - 1]);
 #endif
+
 	/* special cases */
 	for (i = 0; i < ARRAY_SIZE(LABEL_EXCEPTIONS); i++)
 		if (!StrCmp(LABEL_EXCEPTIONS[i].name, label))
 			return LABEL_EXCEPTIONS[i].flash_func(data, size);
 
-	return flash_partition(data, size, label);
+	full_label = (CHAR16 *)slot_label(label);
+
+	if (!full_label) {
+		error(L"invalid bootloader label");
+		return EFI_INVALID_PARAMETER;
+	}
+
+	return flash_partition(data, size, full_label);
 }
 
 EFI_STATUS flash_file(EFI_HANDLE image, CHAR16 *filename, CHAR16 *label)
@@ -569,22 +607,76 @@ static EFI_STATUS erase_blocks(EFI_HANDLE handle, EFI_BLOCK_IO *bio, EFI_LBA sta
 	return fill_zero(bio, start, end);
 }
 
-EFI_STATUS erase_by_label(CHAR16 *label)
+static EFI_STATUS fast_erase_part(const CHAR16 *label)
 {
 	EFI_STATUS ret;
+	EFI_LBA start, end, min_end;
 
-	ret = gpt_get_partition_by_label(label, &gparti, LOGICAL_UNIT_USER);
+	ret = gpt_get_partition_by_label(label, p_gparti, LOGICAL_UNIT_USER);
 	if (EFI_ERROR(ret)) {
 		efi_perror(ret, L"Failed to get partition %s", label);
 		return ret;
 	}
-	ret = erase_blocks(gparti.handle, gparti.bio, gparti.part.starting_lba, gparti.part.ending_lba);
+
+	start = p_gparti->part.starting_lba;
+	end = p_gparti->part.ending_lba;
+	min_end = start + (FS_MGR_SIZE / p_gparti->bio->Media->BlockSize) + 1;
+
+	ret = fill_zero(p_gparti->bio, start, min(min_end, end));
 	if (EFI_ERROR(ret)) {
 		efi_perror(ret, L"Failed to erase partition %s", label);
 		return ret;
 	}
-	if (!CompareGuid(&gparti.part.type, &EfiPartTypeSystemPartitionGuid))
+
+	if (!CompareGuid(&p_gparti->part.type, &EfiPartTypeSystemPartitionGuid))
 		return gpt_refresh();
+
+	return EFI_SUCCESS;
+}
+
+EFI_STATUS erase_by_label(CHAR16 *label)
+{
+	EFI_STATUS ret;
+	BOOLEAN is_data = (!StrCmp(label, L"userdata") || !StrCmp(label, L"data"));
+	BOOLEAN is_share_data = !StrCmp(label, L"share_data");
+
+	/* userdata/data partition only need to be erased once during each boot */
+	if (is_data || is_share_data) {
+		if ((is_data && userdata_erased) || (is_share_data && share_data_erased)) {
+			debug(L"userdata/share_data partition had already been erased. skip.");
+			return EFI_SUCCESS;
+		}
+
+		if (new_install_device) {
+			debug(L"New install devcie, fast erase userdata/share_data partition");
+			return fast_erase_part(label);
+		} else {
+#ifndef USER
+			debug(L"fast erase userdata/share_data partition for userdebug build");
+			return fast_erase_part(label);
+#endif
+		}
+	}
+
+	ret = gpt_get_partition_by_label(label, p_gparti, LOGICAL_UNIT_USER);
+	if (EFI_ERROR(ret)) {
+		efi_perror(ret, L"Failed to get partition %s", label);
+		return ret;
+	}
+	ret = erase_blocks(p_gparti->handle, p_gparti->bio, p_gparti->part.starting_lba, p_gparti->part.ending_lba);
+	if (EFI_ERROR(ret)) {
+		efi_perror(ret, L"Failed to erase partition %s", label);
+		return ret;
+	}
+	if (!CompareGuid(&p_gparti->part.type, &EfiPartTypeSystemPartitionGuid))
+		return gpt_refresh();
+
+#ifdef USER
+	if (is_data)
+		userdata_erased = TRUE;
+	if (is_share_data)
+		share_data_erased = TRUE;
+#endif
 
 	return EFI_SUCCESS;
 }
@@ -603,8 +695,8 @@ EFI_STATUS garbage_disk(void)
 		return ret;
 	}
 
-	size = gparti.bio->Media->BlockSize * N_BLOCK;
-	ret = alloc_aligned(&chunk, &aligned_chunk, size, gparti.bio->Media->IoAlign);
+	size = (UINTN)(p_gparti->bio->Media->BlockSize) * N_BLOCK;
+	ret = alloc_aligned(&chunk, &aligned_chunk, size, p_gparti->bio->Media->IoAlign);
 	if (EFI_ERROR(ret)) {
 		efi_perror(ret, L"Unable to allocate the garbage chunk");
 		return ret;
@@ -617,9 +709,18 @@ EFI_STATUS garbage_disk(void)
 		return ret;
 	}
 
-	ret = fill_with(gparti.bio, gparti.part.starting_lba,
-			gparti.part.ending_lba, aligned_chunk, N_BLOCK);
+	ret = fill_with(p_gparti->bio, p_gparti->part.starting_lba,
+			p_gparti->part.ending_lba, aligned_chunk, N_BLOCK);
 
 	FreePool(chunk);
 	return gpt_refresh();
+}
+
+void part_select(int num)
+{
+	if (num == 0)
+		p_gparti = &gparti;
+
+	else
+		p_gparti= &vm_gparti;
 }

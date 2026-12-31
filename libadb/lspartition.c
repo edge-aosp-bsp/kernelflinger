@@ -39,7 +39,7 @@ static EFI_STATUS lspartition_main(INTN argc,
 				   __attribute__((__unused__)) const char **argv)
 {
 	EFI_STATUS ret;
-	struct gpt_partition_interface *gparti;
+	struct gpt_partition_interface *gparti = NULL;
 	UINTN part_count, i, max_len = 0;
 	CHAR16 title_fmt[64], part_fmt[64];
 
@@ -48,8 +48,11 @@ static EFI_STATUS lspartition_main(INTN argc,
 
 
 	ret = gpt_list_partition(&gparti, &part_count, LOGICAL_UNIT_USER);
-	if (EFI_ERROR(ret) || part_count == 0)
+	if (EFI_ERROR(ret) || part_count == 0) {
+		if (gparti) 
+			FreePool(gparti);
 		return EFI_SUCCESS;
+	}
 
 	for (i = 0; i < part_count; i++)
 		max_len = max(max_len, StrLen(gparti[i].part.name));
@@ -68,6 +71,9 @@ static EFI_STATUS lspartition_main(INTN argc,
 		ss_printf(part_fmt, i + 1, gparti[i].part.name, offset,
 			  size / (1024 * 1024));
 	}
+
+	if (gparti)
+		FreePool(gparti);
 
 	return EFI_SUCCESS;
 }

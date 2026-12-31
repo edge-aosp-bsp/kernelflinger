@@ -99,6 +99,10 @@ char* avb_sub_cmdline(AvbOps* ops,
 
   avb_assert(ret != NULL);
 
+  if (ret == NULL) {
+    goto fail;
+  }
+
   /* Replace any additional substitutions. */
   if (additional_substitutions != NULL) {
     for (n = 0; n < additional_substitutions->size; ++n) {
@@ -362,6 +366,11 @@ AvbSlotVerifyResult avb_append_options(
       case AVB_HASHTREE_ERROR_MODE_MANAGED_RESTART_AND_EIO:
         // Should never get here because MANAGED_RESTART_AND_EIO is
         // remapped by avb_manage_hashtree_error_mode().
+        avb_assert_not_reached();
+        break;
+      default:
+        // Handle unexpected value of resolved_hashtree_error_mode
+        // avoid dm_verity_mode and verity_mode being uninitialized
         avb_assert_not_reached();
         break;
     }

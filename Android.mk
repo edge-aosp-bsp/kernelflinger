@@ -21,11 +21,13 @@ endif
 
 KERNELFLINGER_CFLAGS += -DAVB_AB_I_UNDERSTAND_LIBAVB_AB_IS_DEPRECATED
 
-TARGET_USE_TPM := true
-
 ifeq ($(TARGET_UEFI_ARCH),x86_64)
-    KERNELFLINGER_CFLAGS += -D__STDC_VERSION__=199901L
+#    KERNELFLINGER_CFLAGS += -D__STDC_VERSION__=199901L
     KERNELFLINGER_CFLAGS += -DARCH_X86_64=1
+endif
+
+ifeq ($(TARGET_USE_SBL),true)
+    KERNELFLINGER_CFLAGS += -DUSE_SBL
 endif
 
 ifeq ($(TARGET_USE_TRUSTY),true)
@@ -148,49 +150,13 @@ SHARED_STATIC_LIBRARIES := \
 	$(KERNELFLINGER_STATIC_LIBRARIES) \
 	libkernelflinger-$(TARGET_BUILD_VARIANT)
 
-ifeq ($(TARGET_USE_TPM),true)
-    SHARED_STATIC_LIBRARIES += libedk2_tpm
-endif
+SHARED_STATIC_LIBRARIES += libedk2_tpm
 
 include $(CLEAR_VARS)
 LOCAL_MODULE := kernelflinger-$(TARGET_BUILD_VARIANT)
 
 
 # if dm-verity is disabled for eng purpose skip the oem-cert
-ifeq ($(PRODUCT_SUPPORTS_VERITY), true)
-kf_intermediates := $(call intermediates-dir-for,EFI,kernelflinger)
-
-VERITY_CERT := $(kf_intermediates)/verity.cer
-PADDED_VERITY_CERT := $(kf_intermediates)/verity.padded.cer
-OEMCERT_OBJ := $(kf_intermediates)/oemcert.o
-
-$(VERITY_CERT): $(PRODUCTS.$(INTERNAL_PRODUCT).PRODUCT_VERITY_SIGNING_KEY).x509.pem
-	$(transform-pem-cert-to-der-cert)
-
-$(PADDED_VERITY_CERT): $(VERITY_CERT)
-	$(call pad-binary, 4096)
-
-ifeq ($(TARGET_UEFI_ARCH),x86_64)
-    ELF_OUTPUT := elf64-x86-64
-else
-    ELF_OUTPUT := elf32-i386
-endif
-
-sym_binary := $(shell echo _binary_$(PADDED_VERITY_CERT) | sed "s/[\/\.-]/_/g")
-$(OEMCERT_OBJ): $(PADDED_VERITY_CERT)
-	mkdir -p $(@D) && \
-	$(EFI_OBJCOPY) --input binary --output $(ELF_OUTPUT) --binary-architecture i386 $< $@ && \
-	$(EFI_OBJCOPY) --redefine-sym $(sym_binary)_start=_binary_oemcert_start \
-                       --redefine-sym $(sym_binary)_end=_binary_oemcert_end \
-                       --redefine-sym $(sym_binary)_size=_binary_oemcert_size \
-                       --rename-section .data=.oemkeys $@ $@
-
-LOCAL_GENERATED_SOURCES := $(OEMCERT_OBJ)
-else # PRODUCT_SUPPORTS_VERITY
-ifneq (,$(filter user userdebug, $(TARGET_BUILD_VARIANT)))
-
-endif
-endif # PRODUCT_SUPPORTS_VERITY
 
 kf_intermediates := $(call intermediates-dir-for,EFI,kernelflingeravb)
 
@@ -204,7 +170,7 @@ BOOTLOADER_AVB_KEY_PATH := $(BOARD_AVB_KEY_PATH)
 endif
 
 $(AVB_PK): $(BOOTLOADER_AVB_KEY_PATH)
-	external/avb/avbtool extract_public_key --key $< --output $@
+	external/avb/avbtool.py extract_public_key --key $< --output $@
 
 $(PADDED_AVB_PK): $(AVB_PK)
 	$(call pad-binary, 4096)
@@ -240,7 +206,8 @@ LOCAL_STATIC_LIBRARIES := \
 	libefiusb-$(TARGET_BUILD_VARIANT) \
 	libefitcp-$(TARGET_BUILD_VARIANT) \
 	libtransport-$(TARGET_BUILD_VARIANT) \
-	libheci-$(TARGET_BUILD_VARIANT)
+	libheci-$(TARGET_BUILD_VARIANT) \
+	libxbc-$(TARGET_BUILD_VARIANT)
 
 ifeq ($(TARGET_USE_TRUSTY),true)
     LOCAL_STATIC_LIBRARIES += libqltipc-$(TARGET_BUILD_VARIANT)
@@ -256,9 +223,6 @@ endif
 
 LOCAL_CFLAGS := $(SHARED_CFLAGS)
 
-ifeq ($(PRODUCT_SUPPORTS_VERITY), true)
-LOCAL_OBJCOPY_FLAGS := -j .oemkeys
-endif
 
 LOCAL_OBJCOPY_FLAGS := -j .oemkeys
 
@@ -269,7 +233,10 @@ LOCAL_STATIC_LIBRARIES += libavb_kernelflinger-$(TARGET_BUILD_VARIANT)
 
 LOCAL_C_INCLUDES += \
 	$(addprefix $(LOCAL_PATH)/,libkernelflinger) \
-	$(addprefix $(LOCAL_PATH)/,libsslsupport)
+	$(addprefix $(LOCAL_PATH)/,libkernelflinger/fatfs/include) \
+	$(addprefix $(LOCAL_PATH)/,libsslsupport) \
+	$(addprefix $(LOCAL_PATH)/,libxbc)
+
 include $(BUILD_EFI_EXECUTABLE)  # For kernelflinger-$(TARGET_BUILD_VARIANT)
 
 
@@ -278,19 +245,21 @@ LOCAL_MODULE := installer-$(TARGET_BUILD_VARIANT)
 LOCAL_STATIC_LIBRARIES := \
 	$(SHARED_STATIC_LIBRARIES) \
 	libtransport-$(TARGET_BUILD_VARIANT) \
-	libfastboot-for-installer-$(TARGET_BUILD_VARIANT)
+	libfastboot-for-installer-$(TARGET_BUILD_VARIANT) \
+	libxbc-$(TARGET_BUILD_VARIANT)
 
-ifeq ($(TARGET_USE_TPM),true)
-	SHARED_STATIC_LIBRARIES += libedk2_tpm
-endif
+
+SHARED_STATIC_LIBRARIES += libedk2_tpm
 
 LOCAL_CFLAGS := $(SHARED_CFLAGS)
-LOCAL_SRC_FILES := installer.c
+LOCAL_SRC_FILES := installer.c installer_plan.c installer_menu.c
 LOCAL_MODULE_STEM := installer
 LOCAL_C_INCLUDES := \
 	$(addprefix $(LOCAL_PATH)/,libfastboot) \
 	$(addprefix $(LOCAL_PATH)/,libsslsupport) \
-	$(addprefix $(LOCAL_PATH)/,libkernelflinger)
+	$(addprefix $(LOCAL_PATH)/,libkernelflinger) \
+	$(addprefix $(LOCAL_PATH)/,libkernelflinger/fatfs/include) \
+	$(addprefix $(LOCAL_PATH)/,libxbc)
 
 kfins_intermediates := $(call intermediates-dir-for,EFI,kernelflingerins)
 
@@ -304,7 +273,7 @@ BOOTLOADER_AVB_KEY_PATH := $(BOARD_AVB_KEY_PATH)
 endif
 
 $(KFINS_AVB_PK): $(BOOTLOADER_AVB_KEY_PATH)
-	external/avb/avbtool extract_public_key --key $< --output $@
+	external/avb/avbtool.py extract_public_key --key $< --output $@
 
 $(KFINS_PADDED_AVB_PK): $(KFINS_AVB_PK)
 	$(call pad-binary, 4096)
@@ -328,7 +297,9 @@ LOCAL_GENERATED_SOURCES += $(KFINS_AVB_PK_OBJ)
 LOCAL_C_INCLUDES += $(addprefix $(LOCAL_PATH)/,avb)
 LOCAL_STATIC_LIBRARIES += libavb_kernelflinger-$(TARGET_BUILD_VARIANT)
 
+ifneq ($(TARGET_USE_SBL),true)
 include $(BUILD_EFI_EXECUTABLE) # For installer-$(TARGET_BUILD_VARIANT)
+endif
 
 ifeq ($(BOOTLOADER_SLOT), true)
 ifeq ($(BOARD_SLOT_AB_ENABLE),true)
@@ -342,7 +313,6 @@ LOCAL_MODULE_STEM := kfld
 LOCAL_C_INCLUDES += $(addprefix $(LOCAL_PATH)/,avb)
 LOCAL_C_INCLUDES += $(addprefix $(LOCAL_PATH)/,avb/libavb)
 LOCAL_C_INCLUDES += $(addprefix $(LOCAL_PATH)/,avb/libavb_ab)
-
 ifeq ($(TARGET_UEFI_ARCH),x86_64)
     ELF_OUTPUT := elf64-x86-64
 else
@@ -353,18 +323,17 @@ include $(BUILD_EFI_EXECUTABLE) # For installer-$(TARGET_BUILD_VARIANT)
 endif # BOARD_SLOT_AB_ENABLE
 endif # BOOTLOADER_SLOT
 
-
-
 ifeq ($(KERNELFLINGER_SUPPORT_NON_EFI_BOOT),true)
 
 include $(CLEAR_VARS)
-LOCAL_MODULE := kf4abl-$(TARGET_BUILD_VARIANT)
-LOCAL_MODULE_STEM := kf4abl
+LOCAL_MODULE := kf4sbl-$(TARGET_BUILD_VARIANT)
+LOCAL_MODULE_STEM := kf4sbl
 LOCAL_CFLAGS := $(SHARED_CFLAGS)
 
 ifeq ($(KERNELFLINGER_DISABLE_DEBUG_PRINT),true)
     LOCAL_CFLAGS += -D__DISABLE_DEBUG_PRINT
 endif
+
 
 LOCAL_STATIC_LIBRARIES += \
 	libfastboot-$(TARGET_BUILD_VARIANT) \
@@ -377,7 +346,8 @@ LOCAL_STATIC_LIBRARIES += \
 	libefiwrapper-$(TARGET_BUILD_VARIANT) \
 	libefiwrapper_drivers-$(TARGET_BUILD_VARIANT) \
 	efiwrapper-$(TARGET_BUILD_VARIANT) \
-	libelfloader-$(TARGET_BUILD_VARIANT)
+	libelfloader-$(TARGET_BUILD_VARIANT) \
+	libxbc-$(TARGET_BUILD_VARIANT)
 
 ifeq ($(TARGET_USE_TRUSTY),true)
     LOCAL_STATIC_LIBRARIES += libqltipc-$(TARGET_BUILD_VARIANT)
@@ -388,43 +358,18 @@ LOCAL_STATIC_LIBRARIES += libavb_kernelflinger-$(TARGET_BUILD_VARIANT)
 ifneq ($(TARGET_BUILD_VARIANT),user)
     LOCAL_STATIC_LIBRARIES += libadb-$(TARGET_BUILD_VARIANT)
 endif
+#Replace kf4sbl.c by kernelflinger.c
 LOCAL_SRC_FILES := \
-	kf4abl.c
+	kernelflinger.c
+
+ifneq ($(TARGET_BUILD_VARIANT),user)
+    LOCAL_SRC_FILES += unittest.c
+endif
 
 ifneq ($(strip $(KERNELFLINGER_USE_UI)),false)
     LOCAL_SRC_FILES += \
         ux.c
 endif
-ifeq ($(PRODUCT_SUPPORTS_VERITY),true)
-keys4abl_intermediates := $(call intermediates-dir-for,ABL,keys)
-
-ABL_VERITY_CERT := $(keys4abl_intermediates)/verity.cer
-ABL_PADDED_VERITY_CERT := $(keys4abl_intermediates)/verity.padded.cer
-ABL_OEMCERT_OBJ := $(keys4abl_intermediates)/oemcert.o
-
-$(ABL_VERITY_CERT): $(PRODUCTS.$(INTERNAL_PRODUCT).PRODUCT_VERITY_SIGNING_KEY).x509.pem
-	$(transform-pem-cert-to-der-cert)
-
-$(ABL_PADDED_VERITY_CERT): $(ABL_VERITY_CERT)
-	$(call pad-binary, 4096)
-
-ifeq ($(TARGET_IAFW_ARCH),x86_64)
-    ELF_OUTPUT := elf64-x86-64
-else
-    ELF_OUTPUT := elf32-i386
-endif
-
-abl_sym_binary := $(shell echo _binary_$(ABL_PADDED_VERITY_CERT) | sed "s/[\/\.-]/_/g")
-$(ABL_OEMCERT_OBJ): $(ABL_PADDED_VERITY_CERT)
-	mkdir -p $(@D) && \
-	$(EFI_OBJCOPY) --input binary --output $(ELF_OUTPUT) --binary-architecture i386 $< $@ && \
-	$(EFI_OBJCOPY) --redefine-sym $(abl_sym_binary)_start=_binary_oemcert_start \
-                       --redefine-sym $(abl_sym_binary)_end=_binary_oemcert_end \
-                       --redefine-sym $(abl_sym_binary)_size=_binary_oemcert_size \
-                       --rename-section .data=.oemkeys $@ $@
-
-LOCAL_GENERATED_SOURCES := $(ABL_OEMCERT_OBJ)
-endif #.PRODUCT_SUPPORTS_VERITY == true
 
 keys4abl_intermediates := $(call intermediates-dir-for,ABL,keys4abl)
 
@@ -438,7 +383,7 @@ BOOTLOADER_AVB_KEY_PATH := $(BOARD_AVB_KEY_PATH)
 endif
 
 $(ABL_AVB_PK): $(BOOTLOADER_AVB_KEY_PATH)
-	external/avb/avbtool extract_public_key --key $< --output $@
+	external/avb/avbtool.py extract_public_key --key $< --output $@
 
 $(ABL_PADDED_AVB_PK): $(ABL_AVB_PK)
 	$(call pad-binary, 4096)
@@ -461,16 +406,18 @@ $(ABL_AVB_PK_OBJ): $(ABL_PADDED_AVB_PK)
 LOCAL_GENERATED_SOURCES += $(ABL_AVB_PK_OBJ)
 LOCAL_C_INCLUDES := \
 	$(addprefix $(LOCAL_PATH)/,avb)
-
-LOCAL_C_INCLUDES := \
+LOCAL_C_INCLUDES += \
 	$(addprefix $(LOCAL_PATH)/,libkernelflinger)
-LOCAL_C_INCLUDES := \
+LOCAL_C_INCLUDES += \
+	$(addprefix $(LOCAL_PATH)/,libkernelflinger/fatfs/source)
+
+LOCAL_C_INCLUDES += \
 	$(addprefix $(LOCAL_PATH)/,libsslsupport)
-include $(BUILD_ABL_EXECUTABLE)
+include $(BUILD_SBL_EXECUTABLE)
 
 include $(CLEAR_VARS)
-LOCAL_MODULE := fb4abl-$(TARGET_BUILD_VARIANT)
-LOCAL_MODULE_STEM := fb4abl
+LOCAL_MODULE := fb4sbl-$(TARGET_BUILD_VARIANT)
+LOCAL_MODULE_STEM := fb4sbl
 LOCAL_CFLAGS := $(SHARED_CFLAGS)
 
 LOCAL_CFLAGS += -D__FORCE_FASTBOOT
@@ -486,7 +433,8 @@ LOCAL_STATIC_LIBRARIES += \
 	libefiwrapper-$(TARGET_BUILD_VARIANT) \
 	libefiwrapper_drivers-$(TARGET_BUILD_VARIANT) \
 	efiwrapper-$(TARGET_BUILD_VARIANT) \
-	libelfloader-$(TARGET_BUILD_VARIANT)
+	libelfloader-$(TARGET_BUILD_VARIANT) \
+	libxbc-$(TARGET_BUILD_VARIANT)
 
 ifeq ($(TARGET_USE_TRUSTY),true)
     LOCAL_STATIC_LIBRARIES += libqltipc-$(TARGET_BUILD_VARIANT)
@@ -496,26 +444,50 @@ ifneq ($(TARGET_BUILD_VARIANT),user)
     LOCAL_STATIC_LIBRARIES += libadb-$(TARGET_BUILD_VARIANT)
 endif
 LOCAL_STATIC_LIBRARIES += libavb_kernelflinger-$(TARGET_BUILD_VARIANT)
+#reuse kernelflinger.c
 LOCAL_SRC_FILES := \
-	kf4abl.c
+	kernelflinger.c
 
 ifneq ($(strip $(KERNELFLINGER_USE_UI)),false)
     LOCAL_SRC_FILES += \
         ux.c
 endif
 
-ifeq ($(PRODUCT_SUPPORTS_VERITY),true)
-LOCAL_GENERATED_SOURCES := $(ABL_OEMCERT_OBJ)
+ifneq ($(TARGET_BUILD_VARIANT),user)
+    LOCAL_SRC_FILES += unittest.c
 endif
 
 LOCAL_GENERATED_SOURCES += $(ABL_AVB_PK_OBJ)
 LOCAL_C_INCLUDES := \
 	$(addprefix $(LOCAL_PATH)/,avb)
-LOCAL_C_INCLUDES := \
+LOCAL_C_INCLUDES += \
 	$(addprefix $(LOCAL_PATH)/,libkernelflinger)
-LOCAL_C_INCLUDES := \
+LOCAL_C_INCLUDES += \
+	$(addprefix $(LOCAL_PATH)/,libkernelflinger/fatfs/source)
+
+LOCAL_C_INCLUDES += \
 	$(addprefix $(LOCAL_PATH)/,libsslsupport)
-include $(BUILD_ABL_EXECUTABLE)
+include $(BUILD_SBL_EXECUTABLE)
+
+include $(CLEAR_VARS)
+# crash dump for sbl
+LOCAL_MODULE := cd4sbl-$(TARGET_BUILD_VARIANT)
+LOCAL_MODULE_STEM := cd4sbl
+LOCAL_CFLAGS := $(SHARED_CFLAGS)
+
+LOCAL_CFLAGS += -D__CRASH_DUMP
+
+LOCAL_STATIC_LIBRARIES += \
+	$(SHARED_STATIC_LIBRARIES) \
+	libpayload \
+	libefiwrapper-cd-$(TARGET_BUILD_VARIANT) \
+	libefiwrapper_drivers-cd-$(TARGET_BUILD_VARIANT) \
+	efiwrapper-cd-$(TARGET_BUILD_VARIANT)
+
+LOCAL_SRC_FILES := \
+	crashdump.c
+
+include $(BUILD_SBL_EXECUTABLE)
 
 endif  #KERNELFLINGER_SUPPORT_NON_EFI_BOOT
 

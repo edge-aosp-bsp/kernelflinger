@@ -79,10 +79,11 @@ struct mbr {
 } __attribute__((__packed__));
 
 #define GPT_REVISION 0x00010000
-
 struct gpt_disk {
 	EFI_BLOCK_IO *bio;
 	EFI_DISK_IO *dio;
+	uint64_t dio_offset;
+	uint64_t bio_offset;
 	EFI_HANDLE handle;
 	BOOLEAN label_prefix_removed;
 	logical_unit_t log_unit;
@@ -93,6 +94,15 @@ struct gpt_disk {
 /* Allow to scan and flash only one disk at a time
  * this disk could be emmc user area or emmc gpp */
 static struct gpt_disk sdisk;
+
+/* Installer session binding.  Disabled by default. */
+static BOOLEAN bound_mode;
+static EFI_HANDLE bound_handle;
+static EFI_DEVICE_PATH *bound_path;
+static struct gpt_header bound_backup_hdr;
+struct gpt_disk *pdisk = &sdisk;
+static struct gpt_disk vm_disk;
+uint64_t vm_offset = 0;
 
 static EFI_STATUS calculate_crc32(void *data, UINTN size, UINT32 *crc)
 {
@@ -122,7 +132,7 @@ static EFI_STATUS read_gpt_header(struct gpt_disk *disk, UINT64 offset)
 
 	ret = uefi_call_wrapper(disk->dio->ReadDisk, 5, disk->dio,
 				disk->bio->Media->MediaId,
-				offset, sizeof(disk->gpt_hd), (VOID *)&disk->gpt_hd);
+				disk->dio_offset + offset, sizeof(disk->gpt_hd), (VOID *)&disk->gpt_hd);
 	if (EFI_ERROR(ret)) {
 		efi_perror(ret, L"Failed to read disk for GPT header at %lld",
 			   offset);
@@ -149,7 +159,7 @@ static EFI_STATUS read_master_gpt_header(struct gpt_disk *disk)
 
 static EFI_STATUS read_backup_gpt_header(struct gpt_disk *disk)
 {
-	return read_gpt_header(disk, sdisk.bio->Media->LastBlock *
+	return read_gpt_header(disk, pdisk->bio->Media->LastBlock *
 			       disk->bio->Media->BlockSize);
 }
 
@@ -170,10 +180,20 @@ static EFI_STATUS read_gpt_partitions(struct gpt_disk *disk)
 		return EFI_UNSUPPORTED;
 	}
 
-	offset = disk->bio->Media->BlockSize * disk->gpt_hd.entries_lba;
-	size = disk->gpt_hd.number_of_entries * disk->gpt_hd.size_of_entry;
+	if (disk->gpt_hd.size_of_entry != GPT_ENTRY_SIZE) {
+		error(L"Invalid GPT entry size %d, expected %d", disk->gpt_hd.size_of_entry, GPT_ENTRY_SIZE);
+		return EFI_UNSUPPORTED;
+	}
 
-	ret = uefi_call_wrapper(disk->dio->ReadDisk, 5, disk->dio, disk->bio->Media->MediaId, offset, size, disk->partitions);
+	offset = disk->bio->Media->BlockSize * disk->gpt_hd.entries_lba;
+	size = ((UINTN)disk->gpt_hd.number_of_entries) * disk->gpt_hd.size_of_entry;
+
+	if (size > sizeof(disk->partitions)) {
+		error(L"GPT partition table size %d exceeds buffer size %d", size, sizeof(disk->partitions));
+		return EFI_UNSUPPORTED;
+	}
+
+	ret = uefi_call_wrapper(disk->dio->ReadDisk, 5, disk->dio, disk->bio->Media->MediaId, disk->dio_offset + offset, size, disk->partitions);
 	if (EFI_ERROR(ret)) {
 		efi_perror(ret, L"Failed to read GPT partitions");
 		return ret;
@@ -265,6 +285,14 @@ static EFI_STATUS gpt_cache_partition(logical_unit_t log_unit)
 	if (sdisk.dio && sdisk.log_unit == log_unit)
 		return EFI_SUCCESS;
 
+	if (bound_mode) {
+		if (log_unit != LOGICAL_UNIT_USER)
+			return EFI_UNSUPPORTED;
+		if (sdisk.dio && sdisk.handle == bound_handle)
+			return EFI_SUCCESS;
+		return gpt_installer_bind(bound_handle);
+	}
+
 	ret = uefi_call_wrapper(BS->LocateHandleBuffer, 5, ByProtocol, &BlockIoProtocol, NULL, &nb_handle, &handles);
 	if (EFI_ERROR(ret)) {
 		efi_perror(ret, L"Failed to locate Block IO Protocol");
@@ -301,7 +329,6 @@ static EFI_STATUS gpt_cache_partition(logical_unit_t log_unit)
 		ZeroMem(&sdisk.gpt_hd, sizeof(struct gpt_header));
 	}
 	ret = EFI_SUCCESS;
-
 free_handles:
 	FreePool(handles);
 	return ret;
@@ -319,7 +346,7 @@ EFI_STATUS gpt_sync(void)
 	if (!sdisk.bio)
 		return EFI_SUCCESS;
 
-	ret = uefi_call_wrapper(sdisk.bio->FlushBlocks, 1, sdisk.bio);
+	ret = uefi_call_wrapper(sdisk.bio->FlushBlocks, 1, pdisk->bio);
 	if (EFI_ERROR(ret))
 		efi_perror(ret, L"Failed to flush block io interface");
 
@@ -335,10 +362,10 @@ EFI_STATUS gpt_refresh(void)
 		return ret;
 
 	/* Nothing cached, just return */
-	if (!sdisk.bio)
+	if (!pdisk->bio)
 		return EFI_SUCCESS;
 
-	ret = uefi_call_wrapper(BS->ReinstallProtocolInterface, 4, sdisk.handle, &BlockIoProtocol, sdisk.bio, sdisk.bio);
+	ret = uefi_call_wrapper(BS->ReinstallProtocolInterface, 4, pdisk->handle, &BlockIoProtocol, pdisk->bio, pdisk->bio);
 	if (EFI_ERROR(ret)) {
 		efi_perror(ret, L"Failed to Reinstall block io interface on System disk");
 		return ret;
@@ -348,6 +375,7 @@ EFI_STATUS gpt_refresh(void)
 
 	return EFI_SUCCESS;
 }
+
 
 EFI_STATUS gpt_get_root_disk(struct gpt_partition_interface *gpart, logical_unit_t log_unit)
 {
@@ -361,9 +389,9 @@ EFI_STATUS gpt_get_root_disk(struct gpt_partition_interface *gpart, logical_unit
 		return ret;
 
 	gpart->part.starting_lba = 0;
-	gpart->part.ending_lba = sdisk.bio->Media->LastBlock;
-	gpart->bio = sdisk.bio;
-	gpart->dio = sdisk.dio;
+	gpart->part.ending_lba = pdisk->bio->Media->LastBlock;
+	gpart->bio = pdisk->bio;
+	gpart->dio = pdisk->dio;
 
 	return EFI_SUCCESS;
 }
@@ -404,16 +432,17 @@ static struct gpt_partition *gpt_find_partition(const CHAR16 *label)
 
 	android_label = make_android_label(label);
 
-	for (p = 0; p < sdisk.gpt_hd.number_of_entries; p++) {
+	for (p = 0; p < pdisk->gpt_hd.number_of_entries; p++) {
 		struct gpt_partition *part;
 
-		part = &sdisk.partitions[p];
+		part = &pdisk->partitions[p];
 		if (!CompareGuid(&part->type, &NullGuid))
 			continue;
 
 		if (StrCmp(part->name, label) &&
-		    (!android_label || StrCmp(part->name, android_label)))
+		    (!android_label || StrCmp(part->name, android_label))) {
 			continue;
+		}
 
 		debug(L"Found label %s in partition %d", label, p);
 		return part;
@@ -421,6 +450,26 @@ static struct gpt_partition *gpt_find_partition(const CHAR16 *label)
 
 	return NULL;
 }
+
+static struct gpt_partition *gpt_find_partition_by_uuid(EFI_GUID * uuid)
+{
+	UINTN p;
+
+	for (p = 0; p < sdisk.gpt_hd.number_of_entries; p++) {
+		struct gpt_partition *part;
+
+		part = &sdisk.partitions[p];
+		if (CompareGuid(&part->unique, uuid))
+			continue;
+
+
+		debug(L"Found partition %d", p);
+		return part;
+	}
+
+	return NULL;
+}
+
 
 /* OneAndroid adds the "android_" prefix to the Android partition
    labels for the android partitions.  When exposing the partition
@@ -518,6 +567,29 @@ EFI_STATUS get_dedicated_disk(struct gpt_partition_interface *gpart)
 }
 #endif /* MULTI_USER  */
 
+EFI_STATUS gpt_get_efi_partition( struct gpt_partition_interface *gpart)
+{
+	struct gpt_partition *part;
+    UINTN p;
+	if (!gpart)
+		return EFI_INVALID_PARAMETER;
+	for (p = 0; p < sdisk.gpt_hd.number_of_entries; p++) {
+		part = &sdisk.partitions[p];
+		if (!CompareGuid(&part->type, &NullGuid))
+			continue;
+		if (0 == CompareGuid(&part->type, &EfiPartTypeSystemPartitionGuid)) {
+			debug(L"find EFI System guid is matched");
+			copy_part(part, &gpart->part);
+			gpart->bio = sdisk.bio;
+			gpart->dio = sdisk.dio;
+			gpart->handle = sdisk.handle;
+		    return EFI_SUCCESS;
+		}else {
+			continue;
+		}
+	}
+	return EFI_NOT_FOUND;
+}
 EFI_STATUS gpt_get_partition_by_label(const CHAR16 *label,
 				      struct gpt_partition_interface *gpart,
 				      logical_unit_t log_unit)
@@ -548,9 +620,10 @@ EFI_STATUS gpt_get_partition_by_label(const CHAR16 *label,
 	part = gpt_find_partition(label);
 	if (part) {
 		copy_part(part, &gpart->part);
-		gpart->bio = sdisk.bio;
-		gpart->dio = sdisk.dio;
-		gpart->handle = sdisk.handle;
+		gpart->bio = pdisk->bio;
+		gpart->dio = pdisk->dio;
+		gpart->handle = pdisk->handle;
+		gpart->dio_offset = pdisk->dio_offset;
 		return EFI_SUCCESS;
 	}
 
@@ -573,24 +646,24 @@ EFI_STATUS gpt_list_partition(struct gpt_partition_interface **gpartlist, UINTN 
 		return ret;
 
 	*part_count = 0;
-	if (!sdisk.gpt_hd.number_of_entries)
+	if (!pdisk->gpt_hd.number_of_entries)
 		return EFI_SUCCESS;
 
-	*gpartlist = AllocatePool(sdisk.gpt_hd.number_of_entries * sizeof(struct gpt_partition_interface));
+	*gpartlist = AllocatePool(pdisk->gpt_hd.number_of_entries * sizeof(struct gpt_partition_interface));
 	if (!*gpartlist)
 		return EFI_OUT_OF_RESOURCES;
 
-	for (p = 0; p < sdisk.gpt_hd.number_of_entries; p++) {
+	for (p = 0; p < pdisk->gpt_hd.number_of_entries; p++) {
 		struct gpt_partition *part;
 		struct gpt_partition_interface *parti;
 
-		part = &sdisk.partitions[p];
+		part = &pdisk->partitions[p];
 		if (!CompareGuid(&part->type, &NullGuid) || !part->name[0])
 			continue;
 
 		parti = &(*gpartlist)[(*part_count)];
-		parti->bio = sdisk.bio;
-		parti->dio = sdisk.dio;
+		parti->bio = pdisk->bio;
+		parti->dio = pdisk->dio;
 		copy_part(part, &parti->part);
 		(*part_count)++;
 	}
@@ -655,7 +728,7 @@ static EFI_STATUS gpt_check_partition_list(UINTN part_count, struct gpt_bin_part
 		}
 		totsize += gbp[i].length;
 	}
-	disksize = ((sdisk.gpt_hd.last_usable_lba + 1 - sdisk.gpt_hd.first_usable_lba) * sdisk.bio->Media->BlockSize) / MiB;
+	disksize = ((pdisk->gpt_hd.last_usable_lba + 1 - pdisk->gpt_hd.first_usable_lba) * pdisk->bio->Media->BlockSize) / MiB;
 
 	if (totsize > disksize) {
 		error(L"partitions are bigger than the disk, partitions %lld MiB disk %lld MiB", totsize, disksize);
@@ -671,14 +744,14 @@ static VOID gpt_fill_entries(UINTN part_count, struct gpt_bin_part *gbp, struct 
 	UINTN i;
 
 	/* align on MiB boundaries ??? */
-	start_lba = sdisk.gpt_hd.first_usable_lba;
+	start_lba = pdisk->gpt_hd.first_usable_lba;
 
 	for (i = 0; i < part_count; i++) {
 		CopyMem(&gp[i].name, &gbp[i].label, sizeof(gp[i].name));
 		CopyMem(&gp[i].type, &gbp[i].type, sizeof(EFI_GUID));
 		CopyMem(&gp[i].unique, &gbp[i].uuid, sizeof(EFI_GUID));
 		gp[i].starting_lba = start_lba;
-		gp[i].ending_lba = start_lba - 1 + gbp[i].length * (MiB / sdisk.bio->Media->BlockSize);
+		gp[i].ending_lba = start_lba - 1 + gbp[i].length * (MiB / pdisk->bio->Media->BlockSize);
 		start_lba = gp[i].ending_lba + 1;
 		debug(L"partition %s, start %lld, end %lld", gp[i].name, gp[i].starting_lba, gp[i].ending_lba);
 	}
@@ -694,13 +767,18 @@ static EFI_STATUS gpt_write_mbr(void)
 	mbr.sig = 0xAA55;
 	mbr.entries[0].type = PROTECTIVE_MBR;
 	mbr.entries[0].first_lba = 1;
-	if (sdisk.bio->Media->LastBlock > 0xFFFFFFFFULL)
+	if (pdisk->bio->Media->LastBlock > 0xFFFFFFFFULL)
 		mbr.entries[0].lba_count = 0xFFFFFFFFULL;
 	else
-		mbr.entries[0].lba_count = sdisk.bio->Media->LastBlock;
+		mbr.entries[0].lba_count = pdisk->bio->Media->LastBlock;
 
-	ret = uefi_call_wrapper(sdisk.dio->WriteDisk, 5, sdisk.dio, sdisk.bio->Media->MediaId,
-				440, sizeof(struct mbr), &mbr);
+	ret = installer_guard_check_io(pdisk->handle, pdisk->bio,
+				       pdisk->dio_offset + 440, sizeof(struct mbr));
+	if (EFI_ERROR(ret))
+		return ret;
+
+	ret = uefi_call_wrapper(pdisk->dio->WriteDisk, 5, pdisk->dio, pdisk->bio->Media->MediaId,
+				pdisk->dio_offset + 440, sizeof(struct mbr), &mbr);
 	if (EFI_ERROR(ret))
 		error(L"Couldn't write MBR");
 
@@ -712,20 +790,32 @@ static EFI_STATUS gpt_write_table_to_disk(struct gpt_header *gh)
 	UINT64 entries_offset, header_offset, entries_size;
 	EFI_STATUS ret;
 
-	entries_size = gh->number_of_entries * gh->size_of_entry;
-	header_offset = gh->my_lba * sdisk.bio->Media->BlockSize;
-	entries_offset = gh->entries_lba * sdisk.bio->Media->BlockSize;
+	entries_size = ((UINT64)gh->number_of_entries) * gh->size_of_entry;
+	header_offset = gh->my_lba * pdisk->bio->Media->BlockSize;
+	entries_offset = gh->entries_lba * pdisk->bio->Media->BlockSize;
 
-	ret = uefi_call_wrapper(sdisk.dio->WriteDisk, 5, sdisk.dio, sdisk.bio->Media->MediaId,
-				header_offset, sizeof(struct gpt_header), gh);
+	ret = installer_guard_check_io(pdisk->handle, pdisk->bio,
+				       pdisk->dio_offset + header_offset,
+				       sizeof(struct gpt_header));
+	if (EFI_ERROR(ret))
+		return ret;
+
+	ret = uefi_call_wrapper(pdisk->dio->WriteDisk, 5, pdisk->dio, pdisk->bio->Media->MediaId,
+				pdisk->dio_offset + header_offset, sizeof(struct gpt_header), gh);
 	if (EFI_ERROR(ret)) {
 		error(L"Couldn't write GPT header");
 		return ret;
 	}
 
-	ret = uefi_call_wrapper(sdisk.dio->WriteDisk, 5, sdisk.dio, sdisk.bio->Media->MediaId,
-				entries_offset, entries_size,
-				sdisk.partitions);
+	ret = installer_guard_check_io(pdisk->handle, pdisk->bio,
+				       pdisk->dio_offset + entries_offset,
+				       entries_size);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	ret = uefi_call_wrapper(pdisk->dio->WriteDisk, 5, pdisk->dio, pdisk->bio->Media->MediaId,
+				pdisk->dio_offset + entries_offset, entries_size,
+				pdisk->partitions);
 	if (EFI_ERROR(ret))
 		error(L"Couldn't write GPT entries array");
 
@@ -740,14 +830,14 @@ static EFI_STATUS gpt_write_partition_tables(void)
 	struct gpt_header *gh_backup;
 	UINT32 crc;
 
-	gh = &sdisk.gpt_hd;
+	gh = &pdisk->gpt_hd;
 
-	entries_size = gh->number_of_entries * gh->size_of_entry;
+	entries_size = (UINT64)gh->number_of_entries * gh->size_of_entry;
 	gh->my_lba = 1;
-	gh->alternate_lba = sdisk.bio->Media->LastBlock;
+	gh->alternate_lba = pdisk->bio->Media->LastBlock;
 	gh->entries_lba = 2;
 
-	ret = calculate_crc32(sdisk.partitions, entries_size, &crc);
+	ret = calculate_crc32(pdisk->partitions, entries_size, &crc);
 	if (EFI_ERROR(ret))
 		return ret;
 
@@ -772,9 +862,9 @@ static EFI_STATUS gpt_write_partition_tables(void)
 
 	CopyMem(gh_backup, gh, sizeof(struct gpt_header));
 
-	gh_backup->my_lba = gh->alternate_lba;
+	gh_backup->my_lba = gh->alternate_lba;//no mbr here
 	gh_backup->alternate_lba = gh->my_lba;
-	gh_backup->entries_lba = gh_backup->my_lba - entries_size / sdisk.bio->Media->BlockSize;
+	gh_backup->entries_lba = gh_backup->my_lba - entries_size / pdisk->bio->Media->BlockSize;
 
 	ret = set_header_crc32(gh_backup);
 	if (EFI_ERROR(ret))
@@ -792,7 +882,10 @@ static EFI_STATUS gpt_write_partition_tables(void)
 	if (EFI_ERROR(ret))
 		return ret;
 
-	return gpt_refresh();
+	if(pdisk == &sdisk)
+		return gpt_refresh();
+
+	return EFI_SUCCESS;
 }
 
 EFI_STATUS gpt_create(struct gpt_header *gh, UINTN gh_size,
@@ -803,24 +896,32 @@ EFI_STATUS gpt_create(struct gpt_header *gh, UINTN gh_size,
 	if (gh && gbp)
 		return EFI_INVALID_PARAMETER;
 
+	/* An installer session only allows a full table recreation in the
+	   explicitly authorized whole-disk phase. */
+	if (installer_guard_active() &&
+	    installer_guard_get_phase() != INSTALLER_GUARD_GPT_RECREATE) {
+		error(L"Installer guard: refusing to recreate the partition table");
+		return EFI_ACCESS_DENIED;
+	}
+
 	ret = gpt_cache_partition(log_unit);
 	if (EFI_ERROR(ret))
 		return ret;
 
 	if (gh) {
 		if (CompareMem(gh->signature, EFI_PTAB_HEADER_ID, sizeof(gh->signature)) ||
-		    gh_size != GPT_HEADER_SIZE + sizeof(sdisk.partitions))
+		    gh_size != GPT_HEADER_SIZE + sizeof(pdisk->partitions))
 			return EFI_INVALID_PARAMETER;
 
-		CopyMem(&sdisk.gpt_hd, gh, sizeof(sdisk.gpt_hd));
-		CopyMem(sdisk.partitions, (char *)gh + GPT_HEADER_SIZE,
-			sizeof(sdisk.partitions));
+		CopyMem(&pdisk->gpt_hd, gh, sizeof(pdisk->gpt_hd));
+		CopyMem(pdisk->partitions, (char *)gh + GPT_HEADER_SIZE,
+			sizeof(pdisk->partitions));
 		goto out;
 	}
 
 	if (gbp) {
-		gpt_new(&sdisk.gpt_hd, start_lba, sdisk.bio->Media->BlockSize,
-			sdisk.bio->Media->LastBlock);
+		gpt_new(&pdisk->gpt_hd, start_lba, pdisk->bio->Media->BlockSize,
+			pdisk->bio->Media->LastBlock);
 
 		ret = gpt_check_partition_list(part_count, gbp);
 		if (EFI_ERROR(ret))
@@ -831,15 +932,15 @@ EFI_STATUS gpt_create(struct gpt_header *gh, UINTN gh_size,
 			return EFI_INVALID_PARAMETER;
 		}
 
-		memset_s(sdisk.partitions, sizeof(sdisk.partitions), 0, sizeof(sdisk.partitions));
-		gpt_fill_entries(part_count, gbp, sdisk.partitions);
+		memset_s(pdisk->partitions, sizeof(pdisk->partitions), 0, sizeof(pdisk->partitions));
+		gpt_fill_entries(part_count, gbp, pdisk->partitions);
 		goto out;
 	}
 
 	return EFI_INVALID_PARAMETER;
 
 out:
-	sdisk.label_prefix_removed = FALSE;
+	pdisk->label_prefix_removed = FALSE;
 	return gpt_write_partition_tables();
 }
 
@@ -956,9 +1057,14 @@ EFI_STATUS gpt_get_partition_handle(const CHAR16 *label,
 	for (i = 0; i < nb_handle; i++) {
 		/* Check if the logical unit match the requested one */
 		device_path = DevicePathFromHandle(handles[i]);
-		ret = storage_check_logical_unit(device_path, log_unit);
-		if (EFI_ERROR(ret))
-			continue;
+		if (bound_mode) {
+			if (!bound_path || !is_same_device(device_path, bound_path))
+				continue;
+		} else {
+			ret = storage_check_logical_unit(device_path, log_unit);
+			if (EFI_ERROR(ret))
+				continue;
+		}
 
 		hd_path = get_hd_device_path(device_path);
 		if (!hd_path)
@@ -989,7 +1095,7 @@ EFI_STATUS gpt_get_header(struct gpt_header **header, UINTN *size, logical_unit_
 	if (!*header)
 		return EFI_OUT_OF_RESOURCES;
 
-	return memcpy_s(*header, *size, &sdisk.gpt_hd, *size);
+	return memcpy_s(*header, *size, &pdisk->gpt_hd, *size);
 }
 
 EFI_STATUS gpt_get_partitions(struct gpt_partition **partitions, UINTN *size, logical_unit_t log_unit)
@@ -1003,12 +1109,12 @@ EFI_STATUS gpt_get_partitions(struct gpt_partition **partitions, UINTN *size, lo
 	if (EFI_ERROR(ret))
 		return ret;
 
-	*size = sdisk.gpt_hd.number_of_entries * sizeof(*sdisk.partitions);
+	*size = pdisk->gpt_hd.number_of_entries * sizeof(*pdisk->partitions);
 	*partitions = AllocatePool(*size);
 	if (!*partitions)
 		return EFI_OUT_OF_RESOURCES;
 
-	return memcpy_s(*partitions, *size, sdisk.partitions, *size);
+	return memcpy_s(*partitions, *size, pdisk->partitions, *size);
 }
 
 UINT64 get_partition_start(struct gpt_partition_interface *gparti)
@@ -1081,4 +1187,702 @@ EFI_STATUS read_partition_by_label(const CHAR16 *label, INT64 offset, UINT64 len
 	}
 
 	return read_partition(&gpart, offset, len, data);
+}
+
+void set_hard_disk()
+{
+	vm_offset = 0;
+	pdisk = &sdisk;
+	part_select(0);
+}
+
+EFI_STATUS set_vm(const CHAR16 *vm_label)
+{
+	EFI_STATUS ret;
+	struct gpt_partition_interface part1;
+
+	set_hard_disk();
+	ret = gpt_get_partition_by_label(vm_label, &part1, LOGICAL_UNIT_USER);
+	if (EFI_ERROR(ret)) {
+		error(L"Failed to find '%s' partition", vm_label);
+		return EFI_NOT_FOUND;
+	}
+
+	pdisk = &vm_disk;
+	pdisk->bio = sdisk.bio;
+	pdisk->dio = sdisk.dio;
+	pdisk->handle = sdisk.handle;
+	pdisk->dio_offset = sdisk.bio->Media->BlockSize * part1.part.starting_lba;
+	pdisk->bio->Media->LastBlock = part1.part.ending_lba - part1.part.starting_lba;
+	pdisk->bio->Media->BlockSize = sdisk.bio->Media->BlockSize;
+	vm_offset = pdisk->dio_offset;
+
+	ret = gpt_list_partition_on_disk(pdisk);
+	if (EFI_ERROR(ret)) {
+		ZeroMem(&pdisk->gpt_hd, sizeof(struct gpt_header));
+	}
+
+	return EFI_SUCCESS;
+}
+
+EFI_STATUS gpt_get_partition_by_uuid( EFI_GUID * uuid,
+				      struct gpt_partition_interface *gpart,
+				      logical_unit_t log_unit)
+{
+	struct gpt_partition *part;
+	EFI_STATUS ret;
+
+	if (!uuid || !gpart)
+		return EFI_INVALID_PARAMETER;
+
+	ret = gpt_cache_partition(log_unit);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	part = gpt_find_partition_by_uuid(uuid);
+	if (part) {
+		copy_part(part, &gpart->part);
+		gpart->bio = sdisk.bio;
+		gpart->dio = sdisk.dio;
+		gpart->handle = sdisk.handle;
+		return EFI_SUCCESS;
+	}
+	return EFI_NOT_FOUND;
+}
+
+/*
+ * ---------------------------------------------------------------------------
+ * Installer bound-disk support.
+ *
+ * These entry points are only used by an installer session.  They never
+ * change the behaviour of the generic GPT code above: as long as no session
+ * called gpt_installer_bind(), gpt_cache_partition() keeps enumerating the
+ * Block I/O handles exactly as before.
+ * ---------------------------------------------------------------------------
+ */
+
+static EFI_STATUS inst_prepare_disk(EFI_HANDLE handle, struct gpt_disk *disk)
+{
+	EFI_STATUS ret;
+
+	uefi_call_wrapper(BS->ConnectController, 4, handle, NULL, NULL, TRUE);
+
+	ret = uefi_call_wrapper(BS->HandleProtocol, 3, handle, &BlockIoProtocol,
+				(VOID *)&disk->bio);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	if (disk->bio->Media->LogicalPartition || disk->bio->Media->ReadOnly)
+		return EFI_INVALID_PARAMETER;
+
+	ret = uefi_call_wrapper(BS->HandleProtocol, 3, handle, &DiskIoProtocol,
+				(VOID *)&disk->dio);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	return EFI_SUCCESS;
+}
+
+static EFI_STATUS inst_read_header(struct gpt_disk *disk, UINT64 lba,
+				   struct gpt_header *gh)
+{
+	EFI_STATUS ret;
+	UINT32 crc, saved;
+
+	ret = uefi_call_wrapper(disk->dio->ReadDisk, 5, disk->dio,
+				disk->bio->Media->MediaId,
+				disk->dio_offset + lba * (UINT64)disk->bio->Media->BlockSize,
+				sizeof(*gh), gh);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	saved = gh->header_crc32;
+	gh->header_crc32 = 0;
+	ret = calculate_crc32(gh, sizeof(*gh), &crc);
+	gh->header_crc32 = saved;
+	if (EFI_ERROR(ret))
+		return ret;
+
+	return crc == saved ? EFI_SUCCESS : EFI_COMPROMISED_DATA;
+}
+
+static EFI_STATUS inst_validate_header(const struct gpt_header *gh,
+				       UINT64 expected_my_lba,
+				       UINT64 expected_alt_lba,
+				       UINT64 last_block, UINT32 block_size,
+				       BOOLEAN primary)
+{
+	UINT64 entries_blocks;
+
+	if (CompareMem(gh->signature, EFI_PTAB_HEADER_ID, sizeof(gh->signature)))
+		return EFI_NOT_FOUND;
+
+	if (gh->revision < GPT_REVISION)
+		return EFI_UNSUPPORTED;
+
+	if (gh->size != sizeof(struct gpt_header))
+		return EFI_UNSUPPORTED;
+
+	if (gh->my_lba != expected_my_lba || gh->alternate_lba != expected_alt_lba)
+		return EFI_COMPROMISED_DATA;
+
+	if (!gh->number_of_entries || gh->number_of_entries > GPT_ENTRIES)
+		return EFI_UNSUPPORTED;
+
+	if (gh->size_of_entry != GPT_ENTRY_SIZE)
+		return EFI_UNSUPPORTED;
+
+	if (gh->first_usable_lba > gh->last_usable_lba)
+		return EFI_COMPROMISED_DATA;
+
+	if (gh->last_usable_lba >= last_block)
+		return EFI_COMPROMISED_DATA;
+
+	entries_blocks = DIV_ROUND_UP((UINT64)gh->number_of_entries *
+				      gh->size_of_entry, block_size);
+
+	if (primary) {
+		if (gh->entries_lba < 2)
+			return EFI_COMPROMISED_DATA;
+		if (gh->entries_lba + entries_blocks > gh->first_usable_lba)
+			return EFI_COMPROMISED_DATA;
+	} else {
+		if (gh->entries_lba + entries_blocks > gh->my_lba)
+			return EFI_COMPROMISED_DATA;
+		if (gh->entries_lba <= gh->last_usable_lba)
+			return EFI_COMPROMISED_DATA;
+	}
+
+	return EFI_SUCCESS;
+}
+
+static EFI_STATUS inst_read_entries(struct gpt_disk *disk,
+				    const struct gpt_header *gh,
+				    struct gpt_partition *entries)
+{
+	EFI_STATUS ret;
+	UINTN size = (UINTN)gh->number_of_entries * gh->size_of_entry;
+	UINT32 crc;
+
+	ret = uefi_call_wrapper(disk->dio->ReadDisk, 5, disk->dio,
+				disk->bio->Media->MediaId,
+				disk->dio_offset +
+				gh->entries_lba * (UINT64)disk->bio->Media->BlockSize,
+				size, entries);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	ret = calculate_crc32(entries, size, &crc);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	return crc == gh->entries_crc32 ? EFI_SUCCESS : EFI_COMPROMISED_DATA;
+}
+
+EFI_STATUS gpt_installer_bind(EFI_HANDLE handle)
+{
+	EFI_STATUS ret;
+	struct gpt_header primary, backup;
+	struct gpt_partition *entries = NULL, *backup_entries = NULL;
+	UINT64 last_block;
+	UINT32 block_size;
+	UINTN entries_size;
+
+	if (!handle)
+		return EFI_INVALID_PARAMETER;
+
+	if (bound_mode && bound_handle != handle)
+		return EFI_ACCESS_DENIED;
+
+	ZeroMem(&sdisk, sizeof(sdisk));
+	pdisk = &sdisk;
+
+	ret = inst_prepare_disk(handle, &sdisk);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	block_size = sdisk.bio->Media->BlockSize;
+	last_block = sdisk.bio->Media->LastBlock;
+
+	ret = inst_read_header(&sdisk, 1, &primary);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	ret = inst_validate_header(&primary, 1, last_block, last_block,
+				       block_size, TRUE);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	ret = inst_read_header(&sdisk, last_block, &backup);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	ret = inst_validate_header(&backup, last_block, 1, last_block,
+				       block_size, FALSE);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	/* The position fields legitimately differ between the two headers,
+	   only the content fields must match. */
+	if (CompareGuid(&primary.disk_uuid, &backup.disk_uuid) ||
+	    primary.first_usable_lba != backup.first_usable_lba ||
+	    primary.last_usable_lba != backup.last_usable_lba ||
+	    primary.number_of_entries != backup.number_of_entries ||
+	    primary.size_of_entry != backup.size_of_entry ||
+	    primary.entries_crc32 != backup.entries_crc32)
+		return EFI_COMPROMISED_DATA;
+
+	entries_size = (UINTN)primary.number_of_entries * primary.size_of_entry;
+
+	entries = AllocateZeroPool(entries_size);
+	backup_entries = AllocateZeroPool(entries_size);
+	if (!entries || !backup_entries) {
+		ret = EFI_OUT_OF_RESOURCES;
+		goto out;
+	}
+
+	ret = inst_read_entries(&sdisk, &primary, entries);
+	if (EFI_ERROR(ret))
+		goto out;
+
+	ret = inst_read_entries(&sdisk, &backup, backup_entries);
+	if (EFI_ERROR(ret))
+		goto out;
+
+	if (CompareMem(entries, backup_entries, entries_size)) {
+		ret = EFI_COMPROMISED_DATA;
+		goto out;
+	}
+
+	if (!bound_path) {
+		bound_path = DuplicateDevicePath(DevicePathFromHandle(handle));
+		if (!bound_path) {
+			ret = EFI_OUT_OF_RESOURCES;
+			goto out;
+		}
+	}
+
+	CopyMem(&sdisk.gpt_hd, &primary, sizeof(primary));
+	ZeroMem(sdisk.partitions, sizeof(sdisk.partitions));
+	CopyMem(sdisk.partitions, entries, entries_size);
+	sdisk.handle = handle;
+	sdisk.log_unit = LOGICAL_UNIT_USER;
+	CopyMem(&bound_backup_hdr, &backup, sizeof(backup));
+
+	bound_handle = handle;
+	bound_mode = TRUE;
+
+out:
+	if (entries)
+		FreePool(entries);
+	if (backup_entries)
+		FreePool(backup_entries);
+
+	return ret;
+}
+
+void gpt_installer_unbind(void)
+{
+	if (bound_path) {
+		FreePool(bound_path);
+		bound_path = NULL;
+	}
+
+	bound_handle = NULL;
+	bound_mode = FALSE;
+	ZeroMem(&bound_backup_hdr, sizeof(bound_backup_hdr));
+
+	gpt_free_cache();
+}
+
+BOOLEAN gpt_installer_is_bound(void)
+{
+	return bound_mode;
+}
+
+EFI_STATUS gpt_installer_snapshot(struct gpt_header *hdr,
+				  struct gpt_partition *entries,
+				  UINTN entries_max, UINTN *nb_entries)
+{
+	UINTN size;
+
+	if (!bound_mode || !sdisk.dio)
+		return EFI_NOT_READY;
+
+	if (!hdr || !entries || !nb_entries)
+		return EFI_INVALID_PARAMETER;
+
+	if (entries_max < sdisk.gpt_hd.number_of_entries)
+		return EFI_BUFFER_TOO_SMALL;
+
+	CopyMem(hdr, &sdisk.gpt_hd, sizeof(*hdr));
+
+	size = (UINTN)sdisk.gpt_hd.number_of_entries * sizeof(struct gpt_partition);
+	CopyMem(entries, sdisk.partitions, size);
+	*nb_entries = sdisk.gpt_hd.number_of_entries;
+
+	return EFI_SUCCESS;
+}
+
+EFI_STATUS gpt_installer_backup_header(struct gpt_header *hdr)
+{
+	if (!bound_mode)
+		return EFI_NOT_READY;
+
+	if (!hdr)
+		return EFI_INVALID_PARAMETER;
+
+	CopyMem(hdr, &bound_backup_hdr, sizeof(*hdr));
+
+	return EFI_SUCCESS;
+}
+
+static BOOLEAN inst_name_matches(const CHAR16 *entry_name, const CHAR16 *label)
+{
+	if (!StrCmp(entry_name, label))
+		return TRUE;
+
+	/* userdata and data are aliases of each other. */
+	if (!StrCmp(label, L"userdata") && !StrCmp(entry_name, L"data"))
+		return TRUE;
+	if (!StrCmp(label, L"data") && !StrCmp(entry_name, L"userdata"))
+		return TRUE;
+
+	return FALSE;
+}
+
+static BOOLEAN inst_label_conflict(struct gpt_partition *entries, UINTN nb,
+				   const CHAR16 *label)
+{
+	UINTN i, len;
+	CHAR16 prefixed[GPT_NAME_LEN];
+
+	len = StrLen(label);
+
+	for (i = 0; i < nb; i++) {
+		if (!CompareGuid(&entries[i].type, &NullGuid))
+			continue;
+
+		if (inst_name_matches(entries[i].name, label))
+			return TRUE;
+
+		if (len + ARRAY_SIZE(ANDROID_PREFIX) <= ARRAY_SIZE(prefixed)) {
+			CopyMem(prefixed, ANDROID_PREFIX,
+				sizeof(ANDROID_PREFIX) - sizeof(CHAR16));
+			CopyMem(&prefixed[ARRAY_SIZE(ANDROID_PREFIX) - 1], label,
+				(len + 1) * sizeof(CHAR16));
+			if (!StrCmp(entries[i].name, prefixed))
+				return TRUE;
+		}
+	}
+
+	return FALSE;
+}
+
+static BOOLEAN inst_guid_used(struct gpt_partition *entries, UINTN nb,
+			      EFI_GUID *guid)
+{
+	UINTN i;
+
+	for (i = 0; i < nb; i++)
+		if (CompareGuid(&entries[i].type, &NullGuid) &&
+		    !CompareGuid(&entries[i].unique, guid))
+			return TRUE;
+
+	return FALSE;
+}
+
+static EFI_STATUS inst_new_guid(struct gpt_partition *entries, UINTN nb,
+				EFI_GUID *guid)
+{
+	EFI_STATUS ret;
+	UINTN attempt;
+
+	for (attempt = 0; attempt < 16; attempt++) {
+		ret = generate_random_numbers((CHAR8 *)guid, sizeof(*guid));
+		if (EFI_ERROR(ret))
+			return ret;
+
+		if (!CompareGuid(guid, &NullGuid))
+			continue;
+
+		if (!inst_guid_used(entries, nb, guid))
+			return EFI_SUCCESS;
+	}
+
+	return EFI_OUT_OF_RESOURCES;
+}
+
+static EFI_STATUS inst_write_table(struct gpt_disk *disk,
+				   const struct gpt_header *gh,
+				   const struct gpt_partition *entries)
+{
+	EFI_STATUS ret;
+	UINT64 entries_offset, header_offset, entries_size;
+
+	entries_size = (UINT64)gh->number_of_entries * gh->size_of_entry;
+	header_offset = gh->my_lba * (UINT64)disk->bio->Media->BlockSize;
+	entries_offset = gh->entries_lba * (UINT64)disk->bio->Media->BlockSize;
+
+	/* Write the entries first: a torn write then leaves the header CRC
+	   mismatched instead of pointing at a half written array. */
+	ret = installer_guard_check_io(disk->handle, disk->bio,
+				       disk->dio_offset + entries_offset,
+				       entries_size);
+	if (EFI_ERROR(ret))
+		return ret;
+
+	ret = uefi_call_wrapper(disk->dio->WriteDisk, 5, disk->dio,
+				disk->bio->Media->MediaId,
+				disk->dio_offset + entries_offset,
+				entries_size, (VOID *)entries);
+	if (EFI_ERROR(ret)) {
+		error(L"Couldn't write GPT entries array");
+		return ret;
+	}
+
+	ret = installer_guard_check_io(disk->handle, disk->bio,
+				       disk->dio_offset + header_offset,
+				       sizeof(struct gpt_header));
+	if (EFI_ERROR(ret))
+		return ret;
+
+	ret = uefi_call_wrapper(disk->dio->WriteDisk, 5, disk->dio,
+				disk->bio->Media->MediaId,
+				disk->dio_offset + header_offset,
+				sizeof(struct gpt_header), (VOID *)gh);
+	if (EFI_ERROR(ret))
+		error(L"Couldn't write GPT header");
+
+	return ret;
+}
+
+static EFI_STATUS inst_verify_table(struct gpt_disk *disk,
+				    const struct gpt_header *gh,
+				    const struct gpt_partition *entries)
+{
+	EFI_STATUS ret;
+	struct gpt_header read_hdr;
+	struct gpt_partition *read_entries;
+	UINTN size = (UINTN)gh->number_of_entries * gh->size_of_entry;
+
+	read_entries = AllocateZeroPool(size);
+	if (!read_entries)
+		return EFI_OUT_OF_RESOURCES;
+
+	ret = inst_read_header(disk, gh->my_lba, &read_hdr);
+	if (EFI_ERROR(ret))
+		goto out;
+
+	ret = inst_read_entries(disk, &read_hdr, read_entries);
+	if (EFI_ERROR(ret))
+		goto out;
+
+	if (CompareMem(&read_hdr, gh, sizeof(*gh)) ||
+	    CompareMem(read_entries, entries, size))
+		ret = EFI_COMPROMISED_DATA;
+
+out:
+	FreePool(read_entries);
+
+	return ret;
+}
+
+/*
+ * Append the template partitions inside [start_lba, end_lba) without
+ * touching any existing entry, the protective MBR or the disk GUID.
+ */
+EFI_STATUS gpt_installer_append(const struct gpt_bin_part *gbp, UINTN part_count,
+				UINT64 start_lba, UINT64 end_lba)
+{
+	EFI_STATUS ret;
+	struct gpt_partition *orig = NULL, *new_entries = NULL;
+	struct gpt_header primary, backup;
+	UINTN i, j, nb_entries, entries_size, free_slots = 0, data_index = 0;
+	UINT64 fixed_blocks = 0, data_blocks, blocks, cursor, lba_per_mib;
+	UINT32 crc;
+	BOOLEAN have_data = FALSE;
+
+	if (!bound_mode || !sdisk.dio)
+		return EFI_NOT_READY;
+
+	if (!gbp || !part_count || end_lba <= start_lba)
+		return EFI_INVALID_PARAMETER;
+
+	if (start_lba < sdisk.gpt_hd.first_usable_lba ||
+	    end_lba - 1 > sdisk.gpt_hd.last_usable_lba)
+		return EFI_INVALID_PARAMETER;
+
+	nb_entries = sdisk.gpt_hd.number_of_entries;
+	if (part_count > nb_entries)
+		return EFI_INVALID_PARAMETER;
+
+	lba_per_mib = MiB / sdisk.bio->Media->BlockSize;
+	if (!lba_per_mib)
+		return EFI_UNSUPPORTED;
+
+	/* Template validation: exactly one partition has a -1 length and
+	   every other length must be positive. */
+	for (i = 0; i < part_count; i++) {
+		if (gbp[i].length == -1) {
+			if (have_data)
+				return EFI_INVALID_PARAMETER;
+			have_data = TRUE;
+			data_index = i;
+			continue;
+		}
+
+		if (gbp[i].length <= 0)
+			return EFI_INVALID_PARAMETER;
+
+		fixed_blocks += (UINT64)gbp[i].length * lba_per_mib;
+	}
+
+	if (!have_data)
+		return EFI_INVALID_PARAMETER;
+
+	if (fixed_blocks >= end_lba - start_lba)
+		return EFI_INVALID_PARAMETER;
+
+	data_blocks = (end_lba - start_lba) - fixed_blocks;
+
+	/* end_lba is exclusive, while GPT ending_lba is inclusive. */
+	for (i = 0; i < nb_entries; i++) {
+		if (!CompareGuid(&sdisk.partitions[i].type, &NullGuid)) {
+			free_slots++;
+			continue;
+		}
+		if (sdisk.partitions[i].starting_lba < end_lba &&
+		    sdisk.partitions[i].ending_lba >= start_lba)
+			return EFI_ACCESS_DENIED;
+	}
+
+	if (free_slots < part_count)
+		return EFI_OUT_OF_RESOURCES;
+
+	for (i = 0; i < part_count; i++)
+		if (inst_label_conflict(sdisk.partitions, nb_entries, gbp[i].label))
+			return EFI_INVALID_PARAMETER;
+
+	entries_size = nb_entries * sizeof(struct gpt_partition);
+
+	orig = AllocateZeroPool(entries_size);
+	new_entries = AllocateZeroPool(entries_size);
+	if (!orig || !new_entries) {
+		ret = EFI_OUT_OF_RESOURCES;
+		goto out;
+	}
+
+	CopyMem(orig, sdisk.partitions, entries_size);
+	CopyMem(new_entries, sdisk.partitions, entries_size);
+
+	cursor = start_lba;
+	j = 0;
+
+	for (i = 0; i < part_count; i++) {
+		while (j < nb_entries &&
+		       CompareGuid(&new_entries[j].type, &NullGuid))
+			j++;
+
+		if (j >= nb_entries) {
+			ret = EFI_OUT_OF_RESOURCES;
+			goto out;
+		}
+
+		blocks = (i == data_index) ? data_blocks :
+			(UINT64)gbp[i].length * lba_per_mib;
+
+		if (!blocks || blocks > end_lba - cursor) {
+			ret = EFI_INVALID_PARAMETER;
+			goto out;
+		}
+
+		/* Keep the slot unused until the GUID has passed the duplicate check. */
+		ret = inst_new_guid(new_entries, nb_entries, &new_entries[j].unique);
+		if (EFI_ERROR(ret))
+			goto out;
+
+		CopyMem(new_entries[j].name, gbp[i].label, sizeof(new_entries[j].name));
+		CopyMem(&new_entries[j].type, &gbp[i].type, sizeof(EFI_GUID));
+		new_entries[j].starting_lba = cursor;
+		new_entries[j].ending_lba = cursor + blocks - 1;
+		new_entries[j].attrs.whole = 0;
+
+		cursor += blocks;
+		j++;
+	}
+
+	if (cursor != end_lba) {
+		ret = EFI_INVALID_PARAMETER;
+		goto out;
+	}
+
+	/* Every previously used entry must be byte for byte identical. */
+	for (i = 0; i < nb_entries; i++) {
+		if (!CompareGuid(&orig[i].type, &NullGuid))
+			continue;
+
+		if (CompareMem(&orig[i], &new_entries[i], sizeof(*orig))) {
+			ret = EFI_COMPROMISED_DATA;
+			goto out;
+		}
+	}
+
+	ret = calculate_crc32(new_entries,
+			      (UINTN)nb_entries * sdisk.gpt_hd.size_of_entry, &crc);
+	if (EFI_ERROR(ret))
+		goto out;
+
+	CopyMem(&primary, &sdisk.gpt_hd, sizeof(primary));
+	primary.entries_crc32 = crc;
+	ret = set_header_crc32(&primary);
+	if (EFI_ERROR(ret))
+		goto out;
+
+	CopyMem(&backup, &bound_backup_hdr, sizeof(backup));
+	backup.entries_crc32 = crc;
+	ret = set_header_crc32(&backup);
+	if (EFI_ERROR(ret))
+		goto out;
+
+	/* Backup copy first, then the primary table. */
+	ret = inst_write_table(&sdisk, &backup, new_entries);
+	if (EFI_ERROR(ret))
+		goto out;
+
+	ret = uefi_call_wrapper(sdisk.bio->FlushBlocks, 1, sdisk.bio);
+	if (EFI_ERROR(ret))
+		goto out;
+
+	ret = inst_verify_table(&sdisk, &backup, new_entries);
+	if (EFI_ERROR(ret))
+		goto out;
+
+	ret = inst_write_table(&sdisk, &primary, new_entries);
+	if (EFI_ERROR(ret))
+		goto out;
+
+	ret = uefi_call_wrapper(sdisk.bio->FlushBlocks, 1, sdisk.bio);
+	if (EFI_ERROR(ret))
+		goto out;
+
+	ret = inst_verify_table(&sdisk, &primary, new_entries);
+	if (EFI_ERROR(ret))
+		goto out;
+
+	CopyMem(&sdisk.gpt_hd, &primary, sizeof(primary));
+	CopyMem(sdisk.partitions, new_entries, entries_size);
+	CopyMem(&bound_backup_hdr, &backup, sizeof(backup));
+
+	/* Let the firmware re-enumerate the partition handles; the next
+	   cache access strictly re-validates the bound disk. */
+	ret = gpt_refresh();
+
+out:
+	if (orig)
+		FreePool(orig);
+	if (new_entries)
+		FreePool(new_entries);
+
+	return ret;
 }

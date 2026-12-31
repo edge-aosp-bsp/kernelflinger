@@ -66,9 +66,7 @@ LOCAL_CFLAGS := $(KERNELFLINGER_CFLAGS) \
                 -DTARGET_BOOTLOADER_BOARD_NAME=\"$(TARGET_BOOTLOADER_BOARD_NAME)\"
 LOCAL_STATIC_LIBRARIES := $(KERNELFLINGER_STATIC_LIBRARIES)
 
-ifeq ($(TARGET_USE_TPM),true)
-    LOCAL_STATIC_LIBRARIES += libedk2_tpm
-endif
+LOCAL_STATIC_LIBRARIES += libedk2_tpm
 
 ifeq ($(KERNELFLINGER_ALLOW_UNSUPPORTED_ACPI_TABLE),true)
     LOCAL_CFLAGS += -DALLOW_UNSUPPORTED_ACPI_TABLE
@@ -97,6 +95,11 @@ endif
 ifeq ($(MULTI_USER_SUPPORT),true)
     LOCAL_CFLAGS += -DMULTI_USER
 endif
+
+ifeq ($(DEBUG_GENERATE_RANDOM_SERIAL_NUM), true)
+    LOCAL_CFLAGS += -DDEBUG_GENERATE_RANDOM_SERIAL_NUM
+endif
+
 
 LOCAL_SRC_FILES := \
 	android.c \
@@ -127,12 +130,19 @@ LOCAL_SRC_FILES := \
 	qsort.c \
 	timer.c \
 	nvme.c \
+	ivshmem.c \
 	virtual_media.c \
 	general_block.c \
 	aes_gcm.c \
 	vbmeta_ias.c \
 	android_vb2.c \
-	security_vb2.c
+	security_vb2.c \
+	embedded_controller.c \
+	fatfs.c \
+	fatfs/source/diskio.c \
+	fatfs/source/ff.c \
+	fatfs/source/ffsystem.c \
+	fatfs/source/ffunicode.c
 
 ifeq ($(KERNELFLINGER_SUPPORT_USB_STORAGE),true)
 	LOCAL_SRC_FILES += usb_storage.c \
@@ -160,9 +170,7 @@ else
     LOCAL_SRC_FILES += slot.c
 endif
 
-ifeq ($(TARGET_USE_TPM),true)
-    LOCAL_SRC_FILES += tpm2_security.c
-endif
+LOCAL_SRC_FILES += tpm2_security.c
 
 ifneq ($(strip $(KERNELFLINGER_USE_UI)),false)
     LOCAL_SRC_FILES += \
@@ -257,10 +265,12 @@ LOCAL_C_INCLUDES := $(KERNELFLINGER_LOCAL_PATH)/include \
 		$(res_intermediates)
 
 LOCAL_C_INCLUDES += $(LOCAL_PATH)/../avb
+LOCAL_C_INCLUDES += $(LOCAL_PATH)/../libxbc
 LOCAL_C_INCLUDES += $(LOCAL_PATH)/../avb/libavb
 LOCAL_C_INCLUDES += $(LOCAL_PATH)/../avb/libavb_ab
 LOCAL_C_INCLUDES += $(LOCAL_PATH)/../avb/libavb_user
 LOCAL_C_INCLUDES += $(LOCAL_PATH)/../include/libqltipc
 LOCAL_C_INCLUDES += $(LOCAL_PATH)/../include/libheci
 LOCAL_C_INCLUDES += $(LOCAL_PATH)/../include/libelfloader
+LOCAL_C_INCLUDES += $(LOCAL_PATH)/fatfs/source
 include $(BUILD_EFI_STATIC_LIBRARY)

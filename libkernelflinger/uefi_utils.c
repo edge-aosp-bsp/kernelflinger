@@ -163,7 +163,9 @@ free_info:
 close:
 	uefi_call_wrapper(file->Close, 1, file);
 out:
-	if (EFI_ERROR(ret))
+	if (ret == EFI_NOT_FOUND)
+		info(L"Failed to read file %s: %r", filename, ret);
+	else if (EFI_ERROR(ret))
 		efi_perror(ret, L"Failed to read file %s", filename);
 	return ret;
 }
