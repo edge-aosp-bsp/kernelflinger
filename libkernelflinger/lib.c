@@ -1657,7 +1657,7 @@ VOID __stack_chk_fail()
     __attribute__((weak));
 VOID __stack_chk_fail()
 {
-        panic(L"stack-protector: kernelflinger stack is corrupted");
+        panic(L"stack-protector: kernelflinger stack is corrupted, but booting status may still continue.");
 }
 
 INTN StrcaseCmp(CHAR16 *s1, CHAR16 *s2)
